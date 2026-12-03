@@ -7,7 +7,7 @@ let package = Package(
     platforms: [.iOS(.v17), .macOS(.v13)],
     products: [.library(name: "IrisCore", targets: ["IrisCore"])],
     targets: [
-        .target(name: "IrisCore"),
+        .target(name: "IrisCore", resources: [.copy("Resources/bloks/functions.txt")]),
         .testTarget(name: "IrisCoreTests", dependencies: ["IrisCore"], resources: [.copy("vectors.json")]),
     ]
 )
