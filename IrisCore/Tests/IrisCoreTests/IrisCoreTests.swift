@@ -41,6 +41,35 @@ private final class MemoryBlobStore: BlobStore {
 
 private func json(_ s: String) -> HttpReply { HttpReply(status: 200, body: Array(s.utf8)) }
 
+/// Build a decoded svc36 DataXMessage for a scripted mock link.
+private func dataxMsg(_ messageType: Int, _ payload: [UInt8], channelId: Int = 0, serviceId: Int = 0,
+                      hasError: Bool = false, errorId: Int = 0) -> DataXMessage {
+    DataXMessage(info: MessageInfo(length: payload.count + 4, channelId: channelId, serviceId: serviceId,
+                                   messageType: messageType, errorId: errorId, headerLen: 4,
+                                   setType: serviceId != 0 || messageType != 0, hasError: hasError, isClosed: false),
+                 payload: payload)
+}
+
+/// A scripted GlassesLink: each send may enqueue responses the next receive() returns.
+private final class MockGlassesLink: GlassesLink {
+    var sent: [(channel: Int, type: Int, payload: [UInt8])] = []
+    var statuses: [(channel: Int, errorId: Int)] = []
+    private var inbox: [DataXMessage] = []
+    private var next = 0x8002
+    var responder: ((_ messageType: Int, _ channel: Int) -> [DataXMessage])?
+
+    func openIdentityChannel() -> Int { defer { next += 1 }; return next }
+    func send(channelId: Int, messageType: Int, payload: [UInt8]) throws {
+        sent.append((channelId, messageType, payload))
+        if let responses = responder?(messageType, channelId) { inbox += responses }
+    }
+    func sendStatus(channelId: Int, errorId: Int) throws { statuses.append((channelId, errorId)) }
+    func receive(timeoutMs: Int, onSlow: (() -> Void)?) throws -> DataXMessage {
+        guard !inbox.isEmpty else { throw ProvisioningError("mock: nothing queued") }
+        return inbox.removeFirst()
+    }
+}
+
 /// Re-encode a raw 64-byte r‖s ECDSA signature as X9.62 DER, for SecKeyVerifySignature in a test.
 private func derFromRawSignature(_ raw: [UInt8]) -> [UInt8] {
     func derInteger(_ magnitude: ArraySlice<UInt8>) -> [UInt8] {
@@ -523,6 +552,72 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertThrowsError(try ended.pairRequest(certDer: [], serial: "", deviceNonce: [], appPubkey: [], secondaryCert: [])) {
             XCTAssertTrue($0 is SessionEnded, "\($0)")
         }
+    }
+
+    // MARK: provisioning + trust state machines (milestone 3, part 4)
+
+    func testRunChangeOwnerHappyPath() throws {
+        let backend = PairingBackend(hwAppToken: "HW", userToken: "AR", transport: HttpPostFunc { url, _, _ in
+            if url.hasSuffix("/pair_request") { return json(#"{"pending_ownership_receipt": "PENDING", "receipt_signature": "QUJD"}"#) }
+            if url.hasSuffix("/pair") { return json(#"{"final_ownership_receipt": "FINAL", "receipt_signature": "QUJE"}"#) }
+            return HttpReply(status: 404, body: [])
+        })
+
+        let link = MockGlassesLink()
+        let mirror = 0x0002 // mirror of the first opened channel (0x8002)
+        let identityPayload = Wire.fieldBytes(1, [0xCE, 0x27]) + Wire.fieldBytes(2, Array("SER-1".utf8)) + Wire.fieldBytes(5, [0x55])
+        let devicePending = Receipt(signature: [0x09], bodyJson: Array("DEVPEND".utf8)).encode()
+        link.responder = { type, _ in
+            switch type {
+            case IdentityMsgType.identityRequest: return [dataxMsg(IdentityMsgType.identityResponse, identityPayload, channelId: mirror)]
+            case IdentityMsgType.skipChallenge: return [dataxMsg(IdentityMsgType.skipChallengeAck, Wire.fieldBytes(1, [0xAB, 0xCD]), channelId: mirror)]
+            case IdentityMsgType.startChangeOwnerReq: return [dataxMsg(IdentityMsgType.startChangeOwnerResp, devicePending, channelId: mirror)]
+            case IdentityMsgType.finishChangeOwnerReq: return [dataxMsg(IdentityMsgType.finishChangeOwnerResp, [], channelId: mirror)]
+            default: return []
+            }
+        }
+
+        var steps: [ProvisionStep] = []
+        let changed = try runChangeOwner(link: link, backend: backend, appPubkey: [0x01, 0x02]) { steps.append($0) }
+        XCTAssertEqual(changed.identity.serial, "SER-1")
+        XCTAssertEqual(changed.identity.certDer, [0xCE, 0x27])
+        XCTAssertEqual(changed.receipt.bodyJson, Array("FINAL".utf8))
+        XCTAssertEqual(changed.receipt.signature, Array("ABD".utf8)) // base64 "QUJE" = "ABD"
+        XCTAssertEqual(link.sent.map(\.type),
+                       [IdentityMsgType.identityRequest, IdentityMsgType.skipChallenge,
+                        IdentityMsgType.startChangeOwnerReq, IdentityMsgType.finishChangeOwnerReq])
+        XCTAssertEqual(steps, [.identity, .skipChallenge, .pairRequest, .startChangeOwner, .pair, .finishChangeOwner])
+    }
+
+    func testRunChangeOwnerWrongOwner() throws {
+        let backend = PairingBackend(hwAppToken: "HW", userToken: "AR", transport: HttpPostFunc { _, _, _ in json("{}") })
+        let link = MockGlassesLink()
+        link.responder = { type, _ in
+            type == IdentityMsgType.identityRequest
+                ? [dataxMsg(0, [], channelId: 0x0002, hasError: true, errorId: IdentityStatus.invalidUserId)] : []
+        }
+        XCTAssertThrowsError(try runChangeOwner(link: link, backend: backend, appPubkey: [])) {
+            XCTAssertTrue($0 is WrongOwnerError, "\($0)")
+        }
+    }
+
+    func testRunTrustExchangeBothDirections() throws {
+        let key = generateOwnerKey()
+        let credentials = TrustCredentials(privateKeyPem: key.pem, appPublicKey64: key.publicKey64)
+        let link = MockGlassesLink()
+        let ourMirror = 0x0002
+        link.responder = { type, _ in
+            guard type == IdentityMsgType.enableTrust else { return [] }
+            return [
+                dataxMsg(0, [], channelId: ourMirror, hasError: true, errorId: IdentityStatus.success),            // TX ack
+                dataxMsg(IdentityMsgType.enableTrustEc, [0x01], channelId: 0x8010, serviceId: ServiceIds.identity), // glasses push
+            ]
+        }
+        let result = try runTrustExchange(link: link, txChallenge: [UInt8](repeating: 7, count: 32), credentials: credentials)
+        XCTAssertTrue(result.complete)
+        XCTAssertNil(result.refusal)
+        XCTAssertEqual(link.statuses.first?.channel, DataXConnection.mirror(0x8010))
+        XCTAssertEqual(link.statuses.first?.errorId, IdentityStatus.success)
     }
 
     func testWithTokenRetriesOnSessionEnded() throws {
