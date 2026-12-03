@@ -646,6 +646,41 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertEqual(link.statuses.first?.errorId, IdentityStatus.success)
     }
 
+    // MARK: Bloks foundation (milestone 8a)
+
+    func testLispyParse() throws {
+        guard case let .call(fn, args, local) = try Lispy.parse("(e24 (e1w \"a\" 1))") else { return XCTFail("not a call") }
+        XCTAssertEqual(fn, 18220)        // "e24" base36
+        XCTAssertNil(local)
+        XCTAssertEqual(args.count, 1)
+        guard case let .call(fn2, args2, _) = args[0] else { return XCTFail("inner not a call") }
+        XCTAssertEqual(fn2, 18212)       // "e1w" base36
+        XCTAssertEqual(args2.count, 2)
+        guard case .lit(.string("a")) = args2[0] else { return XCTFail("arg0") }
+        guard case .lit(.int(1)) = args2[1] else { return XCTFail("arg1") }
+
+        // Literals.
+        guard case .lit(.null) = try Lispy.parse("null") else { return XCTFail("null") }
+        guard case .lit(.bool(true)) = try Lispy.parse("true") else { return XCTFail("true") }
+        guard case .lit(.double(1.5)) = try Lispy.parse("1.5") else { return XCTFail("double") }
+        // A payload-local script call: (#foo 1).
+        guard case let .call(-1, localArgs, "foo") = try Lispy.parse("(#foo 1)") else { return XCTFail("local") }
+        XCTAssertEqual(localArgs.count, 1)
+    }
+
+    func testFunctionsTableLoads() throws {
+        // Verifies the bundled functions.txt resource loads and maps both ways.
+        XCTAssertEqual(Functions.id("bk.action.DispatchAsync"), 17335)
+        XCTAssertEqual(Functions.name(17335), "bk.action.DispatchAsync")
+    }
+
+    func testBloksJson() throws {
+        XCTAssertEqual(BloksJson.encode(.object([("a", .bool(true)), ("b", .int(1))]), boolsAsInts: true), #"{"a":1,"b":1}"#)
+        XCTAssertEqual(BloksJson.encode(.object([("a", .bool(true))]), boolsAsInts: false), #"{"a":true}"#)
+        XCTAssertEqual(BloksJson.encode(.array([.string("x"), .int(2)]), boolsAsInts: true), #"["x",2]"#)
+        XCTAssertEqual(BloksJson.decode(#"{"x":[1,true,"y"]}"#), .object([("x", .array([.int(1), .bool(true), .string("y")]))]))
+    }
+
     func testWithTokenRetriesOnSessionEnded() throws {
         let transport = HttpPostFunc { url, _, _ in
             url.hasSuffix("/login") ? json(#"{"access_token":"AR-fresh"}"#) : json(#"{"access_token":"FRLA","user_id":"7"}"#)
