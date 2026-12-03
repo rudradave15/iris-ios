@@ -48,7 +48,10 @@ private let productIds: [String: Int] = [
     "colada": 770, "tiki": 771, "swiftlet": 1537, "ithaca": 1538, "amethyst": 1793, "solvang": 2049,
 ]
 
-public func productId(_ build: String?) -> Int? { parseBuild(build)?.device.flatMap { productIds[$0] } }
+public func productId(_ build: String?) -> Int? {
+    guard let device = parseBuild(build)?.device else { return nil }
+    return productIds[device]
+}
 
 private let displayProducts: Set<Int> = [259, 270, 271]
 public func isDisplayProduct(_ product: Int?) -> Bool { product.map { displayProducts.contains($0) } ?? false }
