@@ -183,11 +183,11 @@ public final class Interpreter {
         }
         on("bk.action.array.Filter") { i, v in
             let list = (arg(v, 0) as? BList)?.items ?? []
-            return BList(try list.filter { strict(try i.call(arg(v, 1), [$0])) })
+            return BList(try list.filter { try strict(i.call(arg(v, 1), [$0])) })
         }
         on("bk.action.array.FindIndex") { i, v in
             let list = (arg(v, 0) as? BList)?.items ?? []
-            for (idx, x) in list.enumerated() where strict(try i.call(arg(v, 1), [x])) { return idx }
+            for (idx, x) in list.enumerated() where try strict(i.call(arg(v, 1), [x])) { return idx }
             return -1
         }
         on("bk.action.array.Reduce") { i, v in
@@ -258,7 +258,7 @@ public final class Interpreter {
         on("bk.action.map.Filter") { i, v in
             let out = BMap()
             if let src = arg(v, 0) as? BMap {
-                for idx in 0..<src.keys.count where strict(try i.call(arg(v, 1), [src.keys[idx], src.vals[idx]])) {
+                for idx in 0..<src.keys.count where try strict(i.call(arg(v, 1), [src.keys[idx], src.vals[idx]])) {
                     out[src.keys[idx]] = src.vals[idx]
                 }
             }
