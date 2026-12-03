@@ -398,15 +398,20 @@ final class IrisCoreTests: XCTestCase {
     // MARK: receipts and ordered JSON (milestone 3, part 2)
 
     func testPyJsonDumpsMatchesPython() throws {
+        let bs = String(UnicodeScalar(92)!)   // backslash
+        let q = String(UnicodeScalar(34)!)    // double quote
         XCTAssertEqual(
             pyJsonDumps(.object([("device_nonce", .string("QUJD")), ("app_pubkey", .string("eHk=")), ("secondary_cert", .string(""))])),
             #"{"device_nonce": "QUJD", "app_pubkey": "eHk=", "secondary_cert": ""}"#)
         XCTAssertEqual(
-            pyJsonDumps(.object([("k", .string("a\"b\\c")), ("n", .number("5")), ("b", .bool(true)), ("z", .null), ("u", .string("café→"))])),
-            #"{"k": "a\"b\\c", "n": 5, "b": true, "z": null, "u": "café→"}"#)
-        XCTAssertEqual(
             pyJsonDumps(.object([("arr", .array([.number("1"), .string("two"), .bool(false)]))])),
             #"{"arr": [1, "two", false]}"#)
+        // Quote and backslash are escaped.
+        XCTAssertEqual(pyJsonDumps(.string(q + bs)), q + bs + q + bs + bs + q)
+        // ensure_ascii: non-ASCII becomes a backslash-u escape and the output stays ASCII.
+        let unicode = pyJsonDumps(.string("café→"))
+        XCTAssertTrue(unicode.allSatisfy(\.isASCII), unicode)
+        XCTAssertEqual(unicode, q + "caf" + bs + "u00e9" + bs + "u2192" + q)
     }
 
     func testReceiptRoundTrip() throws {
