@@ -9,6 +9,9 @@ struct ProbeView: View {
             List {
                 Section("Status") {
                     Text(probe.state).font(.headline)
+                    check("Bluetooth channel", probe.channelOpen)
+                    check("Encrypted handshake", probe.handshakeOk)
+                    check("Decrypted a reply", probe.decryptedOk)
                     if probe.channelOpen {
                         Text("Bytes received: \(probe.bytesIn)")
                         Button("Disconnect", role: .destructive) { probe.disconnect() }
@@ -40,8 +43,13 @@ struct ProbeView: View {
             .navigationTitle("Iris · Link test")
             .toolbar {
                 Button("Scan") { probe.refresh() }
-                ShareLink(item: probe.log.reversed().joined(separator: "\n")) { Image(systemName: "square.and.arrow.up") }
+                ShareLink(item: probe.logText) { Image(systemName: "square.and.arrow.up") }
             }
         }
+    }
+
+    private func check(_ label: String, _ ok: Bool) -> some View {
+        Label(label, systemImage: ok ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(ok ? .green : .secondary)
     }
 }

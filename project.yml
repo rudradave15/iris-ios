@@ -8,11 +8,16 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+packages:
+  IrisCore:
+    path: IrisCore
 targets:
   Iris:
     type: application
     platform: iOS
     sources: [Iris]
+    dependencies:
+      - package: IrisCore
     info:
       path: Iris/Info.plist
       properties:

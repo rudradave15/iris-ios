@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test IrisCore (protocol and crypto)
+        run: cd IrisCore && swift test
+
       - name: Generate Xcode project
         run: |
           brew install xcodegen

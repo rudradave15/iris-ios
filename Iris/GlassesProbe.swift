@@ -1,14 +1,15 @@
 // Iris — an iOS port of Visor (github.com/macedonga/visor) by macedonga. AGPL-3.0.
-// Phase 1 hardware check: can an iPhone find the glasses and open the same LE L2CAP channel Visor uses on Android?
-// Mirrors core/transport/BluetoothLeTransport.kt: GATT service FD5F holds the PSM, default PSM 0x80.
+// Link test, step 2: open the LE L2CAP channel (BluetoothLeTransport.kt), run the AirShield handshake
+// (SecureLink.kt), send EndLinkSetup, and decrypt what the glasses answer. No ownership change, no Meta login.
 import CoreBluetooth
 import Foundation
+import IrisCore
 
 let metaLeService = CBUUID(string: "FD5F")
 let metaPsmCharacteristic = CBUUID(string: "05ACBE9F-6F61-4CA9-80BF-C8BBB52991C0")
 let metaDefaultPsm: CBL2CAPPSM = 0x80
 
-/// Port of parsePsm: 16-bit little-endian words (e.g. `00 00 81 00`); the word in the LE dynamic range, else the fixed one.
+/// Port of parsePsm: 16-bit little-endian words (e.g. `00 00 80 00`); the word in the LE dynamic range, else the fixed one.
 func parsePsm(_ value: [UInt8]) -> CBL2CAPPSM? {
     let words = stride(from: 0, to: value.count / 2 * 2, by: 2).map { CBL2CAPPSM(value[$0]) | (CBL2CAPPSM(value[$0 + 1]) << 8) }
     return words.first { (0x80...0xFF).contains($0) } ?? words.first { (0x01...0x7F).contains($0) }
@@ -27,11 +28,19 @@ final class GlassesProbe: NSObject, ObservableObject {
     @Published var log: [String] = []
     @Published var bytesIn = 0
     @Published var channelOpen = false
+    @Published var handshakeOk = false
+    @Published var decryptedOk = false
 
     private var central: CBCentralManager!
     private var target: CBPeripheral?
+    private var pendingConnect: FoundGlasses?
     private var channel: CBL2CAPChannel?
     private var triedDefaultPsm = false
+
+    private var link: SecureLink?
+    private let assembler = SduAssembler()
+    private var outbox: [UInt8] = []
+    private var endSent = false
 
     override init() {
         super.init()
@@ -44,28 +53,42 @@ final class GlassesProbe: NSObject, ObservableObject {
         log.insert("\(t)  \(line)", at: 0)
     }
 
+    var logText: String { log.reversed().joined(separator: "\n") }
+
     func refresh() {
         guard central.state == .poweredOn else { return }
-        // Glasses already linked to iOS (as an audio device or by the Meta app) don't advertise; ask iOS for them.
-        for p in central.retrieveConnectedPeripherals(withServices: [metaLeService]) {
-            add(p, connected: true)
-        }
+        // Glasses already linked to iOS don't advertise; ask iOS for them.
+        for p in central.retrieveConnectedPeripherals(withServices: [metaLeService]) { add(p, connected: true) }
         central.scanForPeripherals(withServices: [metaLeService], options: nil)
         state = "Scanning for glasses…"
     }
 
     func connect(_ g: FoundGlasses) {
         central.stopScan()
+        // A channel from an earlier try still holds the PSM: drop it and the LE link first, then connect fresh.
+        if let p = target, p.state != .disconnected || channel != nil {
+            note("Closing the earlier link first…")
+            pendingConnect = g
+            closeChannel()
+            central.cancelPeripheralConnection(p)
+            return
+        }
+        start(g)
+    }
+
+    private func start(_ g: FoundGlasses) {
         target = g.peripheral
         g.peripheral.delegate = self
         triedDefaultPsm = false
+        handshakeOk = false
+        decryptedOk = false
         note("Connecting to \(g.name)…")
         central.connect(g.peripheral, options: nil)
     }
 
     func disconnect() {
-        if let p = target { central.cancelPeripheralConnection(p) }
         closeChannel()
+        if let p = target { central.cancelPeripheralConnection(p) }
     }
 
     private func add(_ p: CBPeripheral, connected: Bool) {
@@ -81,10 +104,82 @@ final class GlassesProbe: NSObject, ObservableObject {
     }
 
     private func closeChannel() {
-        channel?.inputStream.close()
-        channel?.outputStream.close()
+        if let channel {
+            channel.inputStream.close()
+            channel.outputStream.close()
+            channel.inputStream.remove(from: .main, forMode: .default)
+            channel.outputStream.remove(from: .main, forMode: .default)
+        }
         channel = nil
         channelOpen = false
+        link = nil
+        outbox = []
+        endSent = false
+        assembler.encrypted = false
+        while assembler.next() != nil {}
+    }
+
+    // MARK: AirShield
+
+    private func beginHandshake() {
+        let l = SecureLink()
+        link = l
+        note("→ RequestEncryption + EnableEncryption (our ECDH key, P-256)")
+        l.start().forEach(send)
+    }
+
+    private func send(_ sdu: [UInt8]) {
+        outbox += sdu
+        flush()
+    }
+
+    private func flush() {
+        guard let out = channel?.outputStream, out.hasSpaceAvailable, !outbox.isEmpty else { return }
+        let n = outbox.withUnsafeBufferPointer { out.write($0.baseAddress!, maxLength: $0.count) }
+        if n > 0 { outbox.removeFirst(n) }
+    }
+
+    private func received(_ bytes: [UInt8]) {
+        assembler.push(bytes)
+        while let sdu = assembler.next() {
+            guard let link else { return }
+            do {
+                for output in try link.handle(sdu) { handle(output) }
+            } catch {
+                note("✗ \(error) on a \(sdu.count) byte frame: \(Array(sdu.prefix(16)).hex)")
+            }
+        }
+    }
+
+    private func handle(_ output: SecureLink.Output) {
+        switch output {
+        case .handshakeDone(let what):
+            assembler.encrypted = true
+            handshakeOk = true
+            state = "Encrypted link up ✅"
+            note("Handshake done: \(what)")
+            // Visor runs svc36 trust here; this test skips it (no owner key yet) and goes straight to EndLinkSetup,
+            // which Visor also sends when trust fails. The glasses answer with their own.
+            if let link, !endSent {
+                endSent = true
+                note("→ EndLinkSetup (encrypted)")
+                link.endLinkSetup().forEach(send)
+            }
+        case .message(let info, let payload, _):
+            if !decryptedOk {
+                decryptedOk = true
+                state = "Decrypted the glasses' reply ✅"
+            }
+            var line = String(format: "← decrypted: channel 0x%04X svc %d type 0x%X", info.channelId, info.serviceId, info.messageType)
+            if info.hasError { line += String(format: " error 0x%X", info.errorId) }
+            if info.messageType == LinkSetupMsgType.endLinkSetup { line += " (their EndLinkSetup)" }
+            line += ", \(payload.count) bytes: \(Array(payload.prefix(20)).hex)\(payload.count > 20 ? " …" : "")"
+            note(line)
+        case .command(let code):
+            note("← command frame, code \(code)")
+        case .substream(let sdu):
+            note("← relay sub-stream frame, \(sdu.count) bytes")
+        }
     }
 }
 
@@ -119,6 +214,10 @@ extension GlassesProbe: CBCentralManagerDelegate {
         state = "Disconnected"
         note("Disconnected\(error.map { ": \($0.localizedDescription)" } ?? "")")
         closeChannel()
+        if let next = pendingConnect {
+            pendingConnect = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.start(next) }
+        }
     }
 }
 
@@ -152,7 +251,7 @@ extension GlassesProbe: CBPeripheralDelegate {
             return
         }
         let bytes = [UInt8](characteristic.value ?? Data())
-        note("PSM characteristic: \(bytes.map { String(format: "%02X", $0) }.joined(separator: " "))")
+        note("PSM characteristic: \(bytes.hex)")
         openChannel(parsePsm(bytes) ?? metaDefaultPsm)
     }
 
@@ -164,14 +263,15 @@ extension GlassesProbe: CBPeripheralDelegate {
         }
         self.channel = channel
         channelOpen = true
-        state = "L2CAP channel open ✅"
-        note(String(format: "L2CAP channel open on PSM 0x%02X — the link Iris needs works on iPhone.", channel.psm))
+        state = "L2CAP channel open"
+        note(String(format: "L2CAP channel open on PSM 0x%02X.", channel.psm))
         channel.inputStream.delegate = self
         channel.outputStream.delegate = self
         channel.inputStream.schedule(in: .main, forMode: .default)
         channel.outputStream.schedule(in: .main, forMode: .default)
         channel.inputStream.open()
         channel.outputStream.open()
+        beginHandshake()
     }
 }
 
@@ -181,12 +281,14 @@ extension GlassesProbe: StreamDelegate {
         case .hasBytesAvailable:
             guard let input = aStream as? InputStream else { return }
             var buf = [UInt8](repeating: 0, count: 4096)
-            let n = input.read(&buf, maxLength: buf.count)
-            if n > 0 {
+            while input.hasBytesAvailable {
+                let n = input.read(&buf, maxLength: buf.count)
+                guard n > 0 else { break }
                 bytesIn += n
-                let head = buf.prefix(min(n, 24)).map { String(format: "%02X", $0) }.joined(separator: " ")
-                note("← \(n) bytes: \(head)\(n > 24 ? " …" : "")")
+                received(Array(buf[0..<n]))
             }
+        case .hasSpaceAvailable:
+            flush()
         case .errorOccurred:
             note("Stream error: \(aStream.streamError?.localizedDescription ?? "unknown")")
         case .endEncountered:
