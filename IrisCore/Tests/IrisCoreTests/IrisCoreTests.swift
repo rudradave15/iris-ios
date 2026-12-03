@@ -468,6 +468,63 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertEqual(identity.secondaryCert, [0xBE, 0xEF])
     }
 
+    // MARK: JSON parsing + pairing backend (milestone 3, part 3b)
+
+    func testPyJsonParse() throws {
+        let bs = String(UnicodeScalar(92)!), q = String(UnicodeScalar(34)!)
+        // Order preserved; numbers/bools/null; round-trips through dumps.
+        let obj = try XCTUnwrap(pyJsonParse(#"{"b": 1, "a": "x", "arr": [true, null, 2.5]}"#))
+        XCTAssertEqual(pyJsonDumps(obj), #"{"b": 1, "a": "x", "arr": [true, null, 2.5]}"#)
+        XCTAssertEqual(obj["a"]?.stringValue, "x")
+        // Quote and backslash escapes (a raw string keeps them literal).
+        XCTAssertEqual(pyJsonParse(#"{"k": "a\"b\\c"}"#)?["k"]?.stringValue, "a" + q + "b" + bs + "c")
+        // \uXXXX (backslash built at runtime so the editor tooling cannot fold it to é).
+        let uInput = "{" + q + "s" + q + ": " + q + "caf" + bs + "u00e9" + q + "}"
+        XCTAssertEqual(pyJsonParse(uInput)?["s"]?.stringValue, "café")
+        // Error helpers.
+        XCTAssertEqual(pyJsonParse(#"{"error": {"message": "nope", "code": 100}}"#)?.errorMessage(), "nope")
+        XCTAssertThrowsError(try XCTUnwrap(pyJsonParse(#"{"error": {"code": 190}}"#)).checkSession()) {
+            XCTAssertTrue($0 is SessionEnded)
+        }
+        XCTAssertNil(pyJsonParse("not json"))
+    }
+
+    func testPairRequestBuildsFormAndParsesReceipt() throws {
+        var seenURL = "", seenHeaders: [String: String] = [:], seenBody: [UInt8] = []
+        let transport = HttpPostFunc { url, headers, body in
+            seenURL = url; seenHeaders = headers; seenBody = body
+            return json(#"{"pending_ownership_receipt": "RB", "receipt_signature": "QUJD"}"#)
+        }
+        let backend = PairingBackend(hwAppToken: "HW|tok", userToken: "AR-user", transport: transport)
+        let receipt = try backend.pairRequest(certDer: [0xDE], serial: "SN1", deviceNonce: [0x01], appPubkey: [0x02], secondaryCert: [])
+
+        XCTAssertEqual(seenURL, "https://graph.facebook-hardware.com/pair_request")
+        XCTAssertEqual(seenHeaders["Content-Encoding"], "gzip")
+        let form = String(decoding: inflateRawDeflate(Array(seenBody[10..<seenBody.count - 8]), expectedSize: seenBody.count + 2048), as: UTF8.self)
+        XCTAssertTrue(form.contains("pair_protocol_version=4"), form)
+        XCTAssertTrue(form.contains("access_token=HW%7Ctok"), form)          // '|' percent-encodes to %7C
+        XCTAssertTrue(form.contains("serial_number=SN1"), form)
+        XCTAssertTrue(form.contains("device_cert=3g%3D%3D"), form)           // base64([0xDE]) = "3g=="
+        // The receipt string body is taken verbatim; the signature is base64-decoded.
+        XCTAssertEqual(receipt.bodyJson, Array("RB".utf8))
+        XCTAssertEqual(receipt.signature, Array("ABC".utf8))                 // base64 "QUJD" = "ABC"
+    }
+
+    func testPairPropagatesErrors() throws {
+        let refused = PairingBackend(hwAppToken: "HW", userToken: "u", transport: HttpPostFunc { _, _, _ in
+            json(#"{"error": {"message": "bad"}}"#)
+        })
+        XCTAssertThrowsError(try refused.pair(devicePendingReceipt: Receipt(signature: [], bodyJson: Array("{}".utf8)))) {
+            XCTAssertTrue($0 is ProvisioningError, "\($0)")
+        }
+        let ended = PairingBackend(hwAppToken: "HW", userToken: "u", transport: HttpPostFunc { _, _, _ in
+            json(#"{"error": {"code": 190}}"#)
+        })
+        XCTAssertThrowsError(try ended.pairRequest(certDer: [], serial: "", deviceNonce: [], appPubkey: [], secondaryCert: [])) {
+            XCTAssertTrue($0 is SessionEnded, "\($0)")
+        }
+    }
+
     func testWithTokenRetriesOnSessionEnded() throws {
         let transport = HttpPostFunc { url, _, _ in
             url.hasSuffix("/login") ? json(#"{"access_token":"AR-fresh"}"#) : json(#"{"access_token":"FRLA","user_id":"7"}"#)
