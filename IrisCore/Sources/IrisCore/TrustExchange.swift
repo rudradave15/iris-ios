@@ -21,12 +21,11 @@ public struct TrustCredentials {
     }
 }
 
-private let trustTimeoutMillis = 5_000
 
 /// Send ENABLE_TRUST for our key and acknowledge the glasses' pushed trust credential, reporting which directions
 /// completed. `txChallenge` is `handshakeTxChallenge(...)` over `SecureLink.binding`.
 public func runTrustExchange(link: GlassesLink, txChallenge: [UInt8], credentials: TrustCredentials,
-                             timeoutMs: Int = trustTimeoutMillis) throws -> TrustResult {
+                             timeoutMs: Int = 5_000) throws -> TrustResult {
     let ourChannel = link.openIdentityChannel()
     try link.send(channelId: ourChannel, messageType: IdentityMsgType.enableTrust,
                   payload: try buildEnableTrust(appPublicKey64: credentials.appPublicKey64,

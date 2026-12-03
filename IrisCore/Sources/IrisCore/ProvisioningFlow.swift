@@ -36,7 +36,7 @@ private let pressTimeoutMillis = 90_000
 
 /// Change owner: four svc36 exchanges around Meta's pair_request and pair.
 public func runChangeOwner(link: GlassesLink, backend: PairingBackend, appPubkey: [UInt8],
-                           onStep: (ProvisionStep) -> Void = { _ in }) throws -> Changed {
+                           onStep: @escaping (ProvisionStep) -> Void = { _ in }) throws -> Changed {
     let channel = link.openIdentityChannel()
     let mirror = DataXConnection.mirror(channel)
 
