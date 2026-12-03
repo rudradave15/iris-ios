@@ -30,6 +30,13 @@ final class GlassesProbe: NSObject, ObservableObject {
     @Published var channelOpen = false
     @Published var handshakeOk = false
     @Published var decryptedOk = false
+    @Published var ownerStep: String?
+    @Published var ownerResult: String?
+
+    /// Set by the app so ownership setup can get a Meta token. When nil, ownership is disabled.
+    var loginSource: WebLoginSource?
+    private var ownershipMode = false
+    private var bleLink: BleGlassesLink?
 
     private var central: CBCentralManager!
     private var target: CBPeripheral?
@@ -113,6 +120,8 @@ final class GlassesProbe: NSObject, ObservableObject {
         channel = nil
         channelOpen = false
         link = nil
+        bleLink?.fail(ProvisioningError("the link to the glasses closed"))
+        bleLink = nil
         outbox = []
         endSent = false
         assembler.encrypted = false
@@ -158,14 +167,20 @@ final class GlassesProbe: NSObject, ObservableObject {
             handshakeOk = true
             state = "Encrypted link up ✅"
             note("Handshake done: \(what)")
-            // Visor runs svc36 trust here; this test skips it (no owner key yet) and goes straight to EndLinkSetup,
-            // which Visor also sends when trust fails. The glasses answer with their own.
-            if let link, !endSent {
+            if ownershipMode {
+                startOwnership()
+            } else if let link, !endSent {
+                // Link test: Visor runs svc36 trust here; this skips it and sends EndLinkSetup, which Visor also
+                // sends when trust fails. The glasses answer with their own.
                 endSent = true
                 note("→ EndLinkSetup (encrypted)")
                 link.endLinkSetup().forEach(send)
             }
-        case .message(let info, let payload, _):
+        case .message(let info, let payload, let raw):
+            if ownershipMode, let bleLink {
+                bleLink.ingest(raw: raw)
+                return
+            }
             if !decryptedOk {
                 decryptedOk = true
                 state = "Decrypted the glasses' reply ✅"
@@ -179,6 +194,75 @@ final class GlassesProbe: NSObject, ObservableObject {
             note("← command frame, code \(code)")
         case .substream(let sdu):
             note("← relay sub-stream frame, \(sdu.count) bytes")
+        }
+    }
+
+    // MARK: ownership (change owner)
+
+    /// Connect and run the change-owner flow so the glasses treat Iris as their owner.
+    func makeOwner(_ g: FoundGlasses) {
+        ownershipMode = true
+        ownerResult = nil
+        ownerStep = "Connecting…"
+        connect(g)
+    }
+
+    private func startOwnership() {
+        guard let link else { return }
+        guard let source = loginSource, source.hasCachedLogin else {
+            ownerStep = nil
+            ownerResult = "Sign in to Meta first."
+            ownershipMode = false
+            return
+        }
+        let ble = BleGlassesLink(link: link) { frame in
+            DispatchQueue.main.async { self.send(frame) }
+        }
+        bleLink = ble
+        note("Starting change-owner over svc36…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                self.setStep("Getting your Meta token…")
+                let token = try source.get()
+                let backend = PairingBackend(hwAppToken: MetaTokens.hw, userToken: token.value)
+                let key = OwnerStore.loadKey() ?? generateOwnerKey()
+                let changed = try runChangeOwner(link: ble, backend: backend, appPubkey: key.publicKey64) { step in
+                    self.setStep(self.describe(step))
+                }
+                OwnerStore.saveKey(key)
+                OwnerStore.serial = changed.identity.serial
+                DispatchQueue.main.async {
+                    self.ownerStep = nil
+                    self.ownerResult = "Iris now owns \(changed.identity.serial) ✅"
+                    self.note("Change-owner complete for \(changed.identity.serial)")
+                    self.ownershipMode = false
+                    self.disconnect()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.ownerStep = nil
+                    self.ownerResult = "✗ \(error)"
+                    self.note("Change-owner failed: \(error)")
+                    self.ownershipMode = false
+                }
+            }
+        }
+    }
+
+    private func setStep(_ text: String) { DispatchQueue.main.async { self.ownerStep = text } }
+
+    private func describe(_ step: ProvisionStep) -> String {
+        switch step {
+        case .token: return "Getting your Meta token…"
+        case .connect: return "Connecting…"
+        case .secureLink: return "Securing the link…"
+        case .identity: return "Reading the glasses' identity…"
+        case .skipChallenge: return "Starting the change of owner…"
+        case .pairRequest: return "Asking Meta for an ownership receipt…"
+        case .startChangeOwner: return "Handing the receipt to the glasses…"
+        case .pressButton: return "Press and hold the glasses' button…"
+        case .pair: return "Getting the final receipt from Meta…"
+        case .finishChangeOwner: return "Finishing up…"
         }
     }
 }
