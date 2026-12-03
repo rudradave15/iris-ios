@@ -12,6 +12,21 @@ private func bytes(_ hex: String) -> [UInt8] {
     return out
 }
 
+/// Identity sealer: the login tests check the flow, not the Keychain (unavailable in CI).
+private final class MemorySealer: Sealer {
+    func seal(_ data: [UInt8]) -> [UInt8] { data }
+    func unseal(_ blob: [UInt8]) -> [UInt8] { blob }
+}
+
+private final class MemoryBlobStore: BlobStore {
+    private var blob: [UInt8]?
+    func load() -> [UInt8]? { blob }
+    func save(_ bytes: [UInt8]) { blob = bytes }
+    func delete() { blob = nil }
+}
+
+private func json(_ s: String) -> HttpReply { HttpReply(status: 200, body: Array(s.utf8)) }
+
 final class IrisCoreTests: XCTestCase {
 
     private var vectors: [String: Any] = [:]
@@ -205,6 +220,115 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertEqual(message.payload, [10, 20, 30])
         // The glasses side bound the inbound channel to its service.
         XCTAssertEqual(glassesConn.registry.serviceForInbound(channel), ServiceIds.identity)
+    }
+
+    // MARK: Meta login (milestone 2)
+
+    func testPyUrlencodeMatchesPython() throws {
+        XCTAssertEqual(pyUrlencode([("a", "b c"), ("x", "y/z")]), "a=b+c&x=y%2Fz")
+        // quote_plus keeps unreserved _.-~, turns space into +, percent-encodes the rest uppercase.
+        XCTAssertEqual(pyQuotePlus("hello world!"), "hello+world%21")
+        XCTAssertEqual(pyQuotePlus("a.b-c_d~e"), "a.b-c_d~e")
+        XCTAssertEqual(pyQuotePlus("=&:/"), "%3D%26%3A%2F")
+        // UTF-8 is encoded byte by byte.
+        XCTAssertEqual(pyQuotePlus("é"), "%C3%A9")
+    }
+
+    func testAuthorizeUrl() throws {
+        let source = WebLoginSource(sealer: MemorySealer(), store: MemoryBlobStore(), arAppToken: "AR|x",
+                                    transport: HttpPostFunc { _, _, _ in json("{}") })
+        let request = source.begin()
+        let prefix = "https://accounts.meta.com/oidc/?app_id=934401142814369&scope=openid&response_type=code" +
+            "&redirect_uri=https%3A%2F%2Faccounts.meta.com%2Fnative%2Foidc%2Fredirect%2Fmetaai&state="
+        XCTAssertTrue(request.url.hasPrefix(prefix), request.url)
+        XCTAssertFalse(request.state.isEmpty)
+        XCTAssertTrue(request.url.hasSuffix(request.state))
+    }
+
+    func testExchangeCode() throws {
+        var seenUrl = ""
+        var seenBody = ""
+        let ok = HttpPostFunc { url, _, body in
+            seenUrl = url
+            seenBody = String(decoding: body, as: UTF8.self)
+            return json(#"{"access_token":"FRLA-123","user_id":"42"}"#)
+        }
+        XCTAssertEqual(try exchangeCode("THECODE", transport: ok), "FRLA-123")
+        XCTAssertEqual(seenUrl, "https://api.accounts.meta.com/native/oidc/token-exchange/")
+        XCTAssertTrue(seenBody.contains("mt_app_id=934401142814369"))
+        XCTAssertTrue(seenBody.contains("oidc_auth_code=THECODE"))
+
+        // A refusal arrives as a problem document.
+        let bad = HttpPostFunc { _, _, _ in json(#"{"title":"Bad Request","status":400,"detail":"nope"}"#) }
+        XCTAssertThrowsError(try exchangeCode("x", transport: bad)) { error in
+            XCTAssertTrue("\(error)".contains("refused"), "\(error)")
+        }
+    }
+
+    func testExchangeFrla() throws {
+        let ok = HttpPostFunc { url, _, body in
+            XCTAssertEqual(url, "https://ar.graph.meta.com/login")
+            XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("frl_access_token=FRLA-123"))
+            return json(#"{"access_token":"AR-token-xyz"}"#)
+        }
+        XCTAssertEqual(try exchangeFrla("FRLA-123", arAppToken: "AR|app", transport: ok), Token("AR-token-xyz"))
+
+        let refused = HttpPostFunc { _, _, _ in json(#"{"error":{"message":"frl rejected"}}"#) }
+        XCTAssertThrowsError(try exchangeFrla("x", arAppToken: "AR|app", transport: refused)) { error in
+            XCTAssertTrue(error is LoginRefused, "\(error)")
+        }
+    }
+
+    func testExchangeAccountToken() throws {
+        let ok = HttpPostFunc { url, headers, _ in
+            XCTAssertEqual(url, "https://ar.graph.meta.com/app_token_exchange")
+            XCTAssertEqual(headers["Authorization"], "OAuth AR-token-xyz")
+            return json(#"{"access_token":"ACC","user_id":"42","name":"Rudra","is_employee":false}"#)
+        }
+        let identity = try exchangeAccountToken(userToken: Token("AR-token-xyz"), transport: ok)
+        XCTAssertEqual(identity.accessToken, "ACC")
+        XCTAssertEqual(identity.userId, "42")
+        XCTAssertEqual(identity.name, "Rudra")
+        XCTAssertFalse(identity.isEmployee)
+
+        // Error code 190 means the login session ended.
+        let ended = HttpPostFunc { _, _, _ in json(#"{"error":{"code":190,"message":"expired"}}"#) }
+        XCTAssertThrowsError(try exchangeAccountToken(userToken: Token("x"), transport: ended)) { error in
+            XCTAssertTrue(error is SessionEnded, "\(error)")
+        }
+    }
+
+    func testWebLoginSourceCachesAndExchanges() throws {
+        let transport = HttpPostFunc { url, _, _ in
+            if url.contains("token-exchange") { return json(#"{"access_token":"FRLA-9","user_id":"7"}"#) }
+            if url.hasSuffix("/login") { return json(#"{"access_token":"AR-9"}"#) }
+            return HttpReply(status: 404, body: Array("{}".utf8))
+        }
+        let store = MemoryBlobStore()
+        let source = WebLoginSource(sealer: MemorySealer(), store: store, arAppToken: "AR|app", transport: transport)
+        XCTAssertFalse(source.hasCachedLogin)
+        try source.finishCode("auth-code")
+        XCTAssertTrue(source.hasCachedLogin)
+        XCTAssertEqual(try source.get(), Token("AR-9"))
+        source.logOut()
+        XCTAssertFalse(source.hasCachedLogin)
+        XCTAssertThrowsError(try source.get())
+    }
+
+    func testWithTokenRetriesOnSessionEnded() throws {
+        let transport = HttpPostFunc { url, _, _ in
+            url.hasSuffix("/login") ? json(#"{"access_token":"AR-fresh"}"#) : json(#"{"access_token":"FRLA","user_id":"7"}"#)
+        }
+        let source = WebLoginSource(sealer: MemorySealer(), store: MemoryBlobStore(), arAppToken: "AR|app", transport: transport)
+        try source.finishCode("code")
+        var calls = 0
+        let result: String = try source.withToken { _ in
+            calls += 1
+            if calls == 1 { throw SessionEnded() }
+            return "ok"
+        }
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(result, "ok")
     }
 
     /// Two SecureLinks complete the handshake with each other and exchange EndLinkSetup.
