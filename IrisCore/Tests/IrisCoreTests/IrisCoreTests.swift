@@ -554,6 +554,32 @@ final class IrisCoreTests: XCTestCase {
         }
     }
 
+    // MARK: device info (milestone 7, svc100)
+
+    func testDecodePeerDeviceInfo() throws {
+        let build = "Meta/anellov3/greathammerhead:14/abc123/129.0.0.218.272:user/release-keys"
+        let payload = Wire.fieldString(1, build) + Wire.fieldString(2, "SN-ABCDE")
+            + Wire.fieldString(8, "Ray-Ban Meta") + Wire.fieldString(9, "129.0.0.218.272")
+        let info = try decodePeerDeviceInfo(payload)
+        XCTAssertEqual(info.build, build)
+        XCTAssertEqual(info.serial, "SN-ABCDE")
+        XCTAssertEqual(info.model, "Ray-Ban Meta")
+        XCTAssertEqual(info.wearablesRelease, "129.0.0.218.272")
+
+        let fingerprint = try XCTUnwrap(parseBuild(build))
+        XCTAssertEqual(fingerprint.product, "anellov3")
+        XCTAssertEqual(fingerprint.device, "greathammerhead")
+        XCTAssertEqual(fingerprint.firmware, "129.0.0.218.272")
+        XCTAssertEqual(fingerprint.type, "user")
+        XCTAssertEqual(fingerprint.otaType, "ota.anellov3.user")
+
+        XCTAssertEqual(productId(build), 266)
+        XCTAssertEqual(productName(productId(build)), "Ray-Ban Meta (Gen 2)")
+        XCTAssertTrue(hasCamera(productId(build)))
+        XCTAssertFalse(isDisplayBuild(build))
+        XCTAssertNil(parseBuild("too/short"))
+    }
+
     // MARK: provisioning + trust state machines (milestone 3, part 4)
 
     func testRunChangeOwnerHappyPath() throws {
