@@ -1,3 +1,5 @@
+import CryptoKit
+import Security
 import XCTest
 @testable import IrisCore
 
@@ -26,6 +28,18 @@ private final class MemoryBlobStore: BlobStore {
 }
 
 private func json(_ s: String) -> HttpReply { HttpReply(status: 200, body: Array(s.utf8)) }
+
+/// Re-encode a raw 64-byte r‖s ECDSA signature as X9.62 DER, for SecKeyVerifySignature in a test.
+private func derFromRawSignature(_ raw: [UInt8]) -> [UInt8] {
+    func derInteger(_ magnitude: ArraySlice<UInt8>) -> [UInt8] {
+        var value = Array(magnitude)
+        while value.count > 1 && value.first == 0 { value.removeFirst() }
+        if (value.first ?? 0) >= 0x80 { value = [0] + value }
+        return [0x02, UInt8(value.count)] + value
+    }
+    let body = derInteger(raw[0..<32]) + derInteger(raw[32..<64])
+    return [0x30, UInt8(body.count)] + body
+}
 
 final class IrisCoreTests: XCTestCase {
 
@@ -313,6 +327,72 @@ final class IrisCoreTests: XCTestCase {
         source.logOut()
         XCTAssertFalse(source.hasCachedLogin)
         XCTAssertThrowsError(try source.get())
+    }
+
+    // MARK: provisioning crypto (milestone 3, part 1)
+
+    func testOwnerKeyRoundTrip() throws {
+        let key = generateOwnerKey()
+        XCTAssertEqual(key.publicKey64.count, 64)
+        let reloaded = try ownerKeyFromPem(key.pem)
+        XCTAssertEqual(reloaded.publicKey64, key.publicKey64)
+        // A PKCS#8 PEM is what we write out.
+        XCTAssertTrue(String(decoding: key.pem, as: UTF8.self).contains("BEGIN PRIVATE KEY"))
+        XCTAssertThrowsError(try ownerKeyFromPem(Array("not a pem".utf8)))
+    }
+
+    func testRawPublicKey() throws {
+        let key = generateOwnerKey()
+        XCTAssertEqual(rawPublicKey(key.publicKey64), key.publicKey64)
+        XCTAssertEqual(rawPublicKey([0x04] + key.publicKey64), key.publicKey64)
+        XCTAssertNil(rawPublicKey([1, 2, 3]))
+    }
+
+    func testBig256() throws {
+        XCTAssertEqual(Big256.halfOrder, bytes("7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8"))
+        let one = [UInt8](repeating: 0, count: 31) + [1]
+        XCTAssertEqual(Big256.subtract(Big256.order, one),
+                       bytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"))
+        XCTAssertEqual(Big256.compare(Big256.order, Big256.halfOrder), 1)
+        XCTAssertEqual(Big256.compare(one, one), 0)
+    }
+
+    func testHandshakeTxChallengeMatchesPython() throws {
+        let tx = handshakeTxChallenge(glChallenge: [UInt8](repeating: 1, count: 16),
+                                      mySeed: [UInt8](repeating: 2, count: 32),
+                                      glReqPub: [UInt8](repeating: 3, count: 64),
+                                      myPub: [UInt8](repeating: 4, count: 64))
+        XCTAssertEqual(tx, bytes("e943a007b111f0888e0da42be23f862f9bb7994be767dda6b4566a2f9b4c8cf3"))
+    }
+
+    func testTrustSignatureIsCanonicalAndVerifies() throws {
+        let key = generateOwnerKey()
+        let digest = Array(SHA256.hash(data: Data("iris".utf8)))
+        let sig = try signTrustDigest(privateKeyPem: key.pem, digest: digest)
+        XCTAssertEqual(sig.count, 64)
+        // s (the high 32 bytes) must be in the low half of the order.
+        XCTAssertLessThanOrEqual(Big256.compare(Array(sig[32..<64]), Big256.halfOrder), 0)
+
+        // Re-encode r‖s as DER and verify against the public key over the same digest.
+        let attributes: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                                         kSecAttrKeyClass as String: kSecAttrKeyClassPublic]
+        let pubKey = try XCTUnwrap(SecKeyCreateWithData(Data([0x04] + key.publicKey64) as CFData, attributes as CFDictionary, nil))
+        let ok = SecKeyVerifySignature(pubKey, .ecdsaSignatureDigestX962SHA256,
+                                       Data(digest) as CFData, Data(derFromRawSignature(sig)) as CFData, nil)
+        XCTAssertTrue(ok)
+
+        XCTAssertThrowsError(try signTrustDigest(privateKeyPem: key.pem, digest: [1, 2, 3]))
+    }
+
+    func testBuildEnableTrust() throws {
+        let key = generateOwnerKey()
+        let tx = [UInt8](repeating: 9, count: 32)
+        let message = try buildEnableTrust(appPublicKey64: key.publicKey64, privateKeyPem: key.pem, txChallenge: tx)
+        let fields = try Wire.parse(message)
+        XCTAssertEqual(fields.bytes(1).count, 32, "field 1 is SHA256(app_pubkey)")
+        XCTAssertEqual(fields.bytes(1), Array(SHA256.hash(data: Data(key.publicKey64))))
+        XCTAssertEqual(fields.bytes(2).count, 64, "field 2 is the 64-byte signature")
+        XCTAssertEqual(fields.varint(3), UInt64(resignProvisioningCapabilities))
     }
 
     func testWithTokenRetriesOnSessionEnded() throws {
