@@ -69,6 +69,8 @@ final class GlassesProbe: NSObject, ObservableObject {
     func note(_ line: String) {
         let t = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         log.insert("\(t)  \(line)", at: 0)
+        // Cap the log so a long-running session doesn't grow it without bound (which freezes the List).
+        if log.count > 200 { log.removeLast(log.count - 200) }
     }
 
     var logText: String { log.reversed().joined(separator: "\n") }
@@ -369,9 +371,9 @@ final class GlassesProbe: NSObject, ObservableObject {
                     self.caseBatteryPercent = merged.caseBattery?.percent
                 }
             }
-            DispatchQueue.main.async {
-                self.note("← svc \(info.serviceId) type 0x\(String(info.messageType, radix: 16)), \(message.payload.count) bytes")
-            }
+            // The glasses push connection-monitor + device-state several times a second; logging every frame floods
+            // the list and freezes the UI. Routine session frames are handled silently (keepalive in BleGlassesLink,
+            // device-state above); nothing is logged per-frame here.
         }
     }
 
