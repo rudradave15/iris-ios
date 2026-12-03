@@ -41,6 +41,12 @@ private final class MemoryBlobStore: BlobStore {
 
 private func json(_ s: String) -> HttpReply { HttpReply(status: 200, body: Array(s.utf8)) }
 
+/// A Ctx with no scripts or extensions, for interpreter unit tests.
+private final class NoCtx: Ctx {
+    func script(_ id: String) throws -> Lambda { throw BloksException("no script \(id)") }
+    func ext(_ interpreter: Interpreter, _ name: String, _ args: [Any?]) throws -> Any? { throw BloksException("no ext \(name)") }
+}
+
 /// Build a decoded svc36 DataXMessage for a scripted mock link.
 private func dataxMsg(_ messageType: Int, _ payload: [UInt8], channelId: Int = 0, serviceId: Int = 0,
                       hasError: Bool = false, errorId: Int = 0) -> DataXMessage {
@@ -644,6 +650,19 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertNil(result.refusal)
         XCTAssertEqual(link.statuses.first?.channel, DataXConnection.mirror(0x8010))
         XCTAssertEqual(link.statuses.first?.errorId, IdentityStatus.success)
+    }
+
+    // MARK: Bloks interpreter (milestone 8c)
+
+    func testInterpreterBasics() throws {
+        let interp = Interpreter()
+        let ctx = NoCtx()
+        XCTAssertEqual(try interp.run(Lispy.parse("(bk.action.i32.Add 2 3)"), ctx: ctx) as? Int, 5)
+        XCTAssertEqual(try interp.run(Lispy.parse("(bk.action.string.Concat \"a\" \"b\")"), ctx: ctx) as? String, "ab")
+        XCTAssertEqual(try interp.run(Lispy.parse("(bk.action.core.If true 1 2)"), ctx: ctx) as? Int, 1)
+        XCTAssertEqual(try interp.run(Lispy.parse("(bk.action.core.If false 1 2)"), ctx: ctx) as? Int, 2)
+        XCTAssertEqual(try interp.run(Lispy.parse("(bk.action.array.Length (bk.action.array.Make 1 2 3))"), ctx: ctx) as? Int, 3)
+        XCTAssertEqual(try interp.run(Lispy.parse("(bk.action.string.ToUpperCase \"hi\")"), ctx: ctx) as? String, "HI")
     }
 
     // MARK: Bloks payload model (milestone 8b)
