@@ -3,16 +3,25 @@ name: Build IPA
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  build:
+  test:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
       - name: Test IrisCore (protocol and crypto)
         run: cd IrisCore && swift test
+
+  build:
+    needs: test
+    # The IPA is built on main and on demand, not for every pull request.
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Generate Xcode project
         run: |

@@ -97,6 +97,116 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertThrowsError(try FrameCrypto(keys: keys).unseal(frame))
     }
 
+    // MARK: DataX channel mux (milestone 1)
+
+    func testChannelRegistry() throws {
+        let r = ChannelRegistry()
+        let first = r.nextLocalChannel()
+        let second = r.nextLocalChannel()
+        // Local channels start at 0x0002 and carry the originator bit.
+        XCTAssertEqual(first, 0x8002)
+        XCTAssertEqual(second, 0x8003)
+        XCTAssertTrue(DataXConnection.hasOriginatorBit(first))
+
+        r.bindLocal(first, ServiceIds.identity)
+        XCTAssertEqual(r.localService(first), ServiceIds.identity)
+        XCTAssertEqual(r.localService(0x8099), 0)
+
+        // A peer-opened channel (originator bit set) binds in the peer map, keyed without the bit.
+        r.bindInbound(0x8005, ServiceIds.atc)
+        XCTAssertEqual(r.serviceForInbound(0x8005), ServiceIds.atc)
+        XCTAssertEqual(r.closeInbound(0x8005), ServiceIds.atc)
+        XCTAssertEqual(r.serviceForInbound(0x8005), 0)
+    }
+
+    /// A message built on an unopened or mis-tagged channel is refused before anything is sealed.
+    func testDataXSendRefusal() throws {
+        let conn = DataXConnection(link: SecureLink())
+        // Nothing opened yet: a send on an originator-bit channel is refused.
+        XCTAssertThrowsError(try conn.send(0x8002, [1], serviceId: ServiceIds.identity))
+        let channel = conn.openChannel(ServiceIds.identity)
+        XCTAssertEqual(channel, 0x8002)
+        // Opened for identity (36); a send tagged for a different service is refused.
+        XCTAssertThrowsError(try conn.send(channel, [1], serviceId: ServiceIds.atc)) { error in
+            XCTAssertTrue(error is ChannelRefused)
+        }
+    }
+
+    /// Several messages packed in one frame, a type tag cached for an untagged follower, and a message split
+    /// across two frames via carry.
+    func testDataXSplitCarryAndTypeCache() throws {
+        let conn = DataXConnection(link: SecureLink())
+        // Message 1: names service 36 and type 0x100, payload [1,2,3,4].
+        let m1 = Header.build(channelId: 0x8002, dataLen: 4, serviceId: ServiceIds.identity, messageType: 0x100) + [1, 2, 3, 4]
+        // Message 2: same channel, no tags, payload [5,6] — inherits type 0x100 from the cache.
+        let m2 = Header.build(channelId: 0x8002, dataLen: 2) + [5, 6]
+        let stream = m1 + m2
+
+        let both = try conn.ingest(stream)
+        XCTAssertEqual(both.count, 2)
+        XCTAssertEqual(both[0].info.channelId, 0x8002)
+        XCTAssertEqual(both[0].info.serviceId, ServiceIds.identity)
+        XCTAssertEqual(both[0].info.messageType, 0x100)
+        XCTAssertEqual(both[0].payload, [1, 2, 3, 4])
+        XCTAssertEqual(both[1].info.messageType, 0x100, "an untagged frame inherits the channel's last type")
+        XCTAssertEqual(both[1].payload, [5, 6])
+
+        // Same stream, cut at 3 bytes: nothing whole yet, the rest arrives on the next frame.
+        let conn2 = DataXConnection(link: SecureLink())
+        XCTAssertEqual(try conn2.ingest(Array(stream[0..<3])).count, 0)
+        let rest = try conn2.ingest(Array(stream[3...]))
+        XCTAssertEqual(rest.count, 2)
+        XCTAssertEqual(rest[0].payload, [1, 2, 3, 4])
+        XCTAssertEqual(rest[1].payload, [5, 6])
+    }
+
+    /// A channel close reports the service bound by the inbound frame that named it.
+    func testDataXCloseReportsService() throws {
+        let conn = DataXConnection(link: SecureLink())
+        let open = Header.build(channelId: 0x8007, dataLen: 1, serviceId: ServiceIds.identity, messageType: 0x100) + [9]
+        _ = try conn.ingest(open)
+        // A close names service 0 (the closed tag); the registry still knows whose channel it was.
+        let close = Header.build(channelId: 0x8007, dataLen: 0, serviceId: 0)
+        let messages = try conn.ingest(close)
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertTrue(messages[0].info.isClosed)
+        XCTAssertEqual(messages[0].closedService, ServiceIds.identity)
+    }
+
+    /// Full handshake, then a DataX message sent through one connection and decoded by the other.
+    func testTwoConnectionsExchangeDataX() throws {
+        let phone = SecureLink(), glasses = SecureLink()
+        let phoneOut = SduAssembler(), glassesOut = SduAssembler()
+        phone.start().forEach(glassesOut.push)
+        glasses.start().forEach(phoneOut.push)
+        while let sdu = phoneOut.next() {
+            for case .handshakeDone in try phone.handle(sdu) { phoneOut.encrypted = true }
+        }
+        while let sdu = glassesOut.next() {
+            for case .handshakeDone in try glasses.handle(sdu) { glassesOut.encrypted = true }
+        }
+        XCTAssertTrue(phone.isOpen && glasses.isOpen)
+
+        let phoneConn = DataXConnection(link: phone)
+        let glassesConn = DataXConnection(link: glasses)
+        let channel = phoneConn.openChannel(ServiceIds.identity)
+        try phoneConn.send(channel, [10, 20, 30], messageType: 0x200, serviceId: ServiceIds.identity).forEach(glassesOut.push)
+
+        var received: DataXMessage?
+        while let sdu = glassesOut.next() {
+            for case .message(_, _, let raw) in try glasses.handle(sdu) {
+                received = try glassesConn.ingest(raw).first
+            }
+        }
+        let message = try XCTUnwrap(received)
+        XCTAssertEqual(message.info.channelId, channel)
+        XCTAssertEqual(message.info.serviceId, ServiceIds.identity)
+        XCTAssertEqual(message.info.messageType, 0x200)
+        XCTAssertEqual(message.payload, [10, 20, 30])
+        // The glasses side bound the inbound channel to its service.
+        XCTAssertEqual(glassesConn.registry.serviceForInbound(channel), ServiceIds.identity)
+    }
+
     /// Two SecureLinks complete the handshake with each other and exchange EndLinkSetup.
     func testHandshakeBetweenTwoLinks() throws {
         let phone = SecureLink(), glasses = SecureLink()
