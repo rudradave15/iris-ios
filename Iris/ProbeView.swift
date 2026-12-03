@@ -15,6 +15,17 @@ struct ProbeView: View {
                 Section("Ownership") {
                     ownershipRows
                 }
+                if probe.ready {
+                    Section("Device") {
+                        if let battery = probe.batteryPercent {
+                            LabeledContent("Battery") { Text("\(battery)%\(probe.batteryCharging ? " ⚡️" : "")") }
+                        } else {
+                            Text("Waiting for status…").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let worn = probe.worn { LabeledContent("Worn", value: worn ? "Yes" : "No") }
+                        if let caseBattery = probe.caseBatteryPercent { LabeledContent("Case battery", value: "\(caseBattery)%") }
+                    }
+                }
                 Section("Status") {
                     Text(probe.state).font(.headline)
                     check("Bluetooth channel", probe.channelOpen)

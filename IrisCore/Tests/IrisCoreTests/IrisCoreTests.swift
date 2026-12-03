@@ -586,6 +586,27 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertNil(parseBuild("too/short"))
     }
 
+    // MARK: device state (svc28 battery)
+
+    func testDecodeDeviceState() throws {
+        let batterySub = Wire.fieldVarint(1, 1)      // health NORMAL
+            + Wire.fieldVarint(2, 1)                  // charge CHARGING
+            + Wire.fieldVarint(3, 85)                 // percent
+            + Wire.fieldVarint(4, 25000)              // temp (milli-°C)
+            + Wire.fieldVarint(5, 4100)               // volts (mV)
+        let payload = Wire.fieldBytes(1, batterySub) + Wire.fieldVarint(9, 1)  // mount DON
+        let state = try decodeDeviceStatePush(payload, display: false, base: nil)
+        XCTAssertEqual(state.battery?.percent, 85)
+        XCTAssertTrue(state.battery?.charging ?? false)
+        XCTAssertEqual(state.battery?.chargeState, "CHARGING")
+        XCTAssertEqual(state.battery?.volts, 4.1)
+        XCTAssertEqual(state.battery?.temperatureC, 25.0)
+        XCTAssertEqual(state.mount, "DON")
+        XCTAssertEqual(state.worn, true)
+        XCTAssertTrue(isDeviceStateType(2005))
+        XCTAssertFalse(isDeviceStateType(0x2005))   // hex 8197, not a device-state type
+    }
+
     // MARK: provisioning + trust state machines (milestone 3, part 4)
 
     func testRunChangeOwnerHappyPath() throws {

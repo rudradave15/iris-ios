@@ -37,6 +37,11 @@ final class GlassesProbe: NSObject, ObservableObject {
     @Published var glassesModel: String?
     @Published var glassesSerial: String?
     @Published var glassesFirmware: String?
+    @Published var batteryPercent: Int?
+    @Published var batteryCharging = false
+    @Published var worn: Bool?
+    @Published var caseBatteryPercent: Int?
+    private var deviceState = DeviceState()
 
     /// Set by the app so ownership setup can get a Meta token. When nil, ownership is disabled.
     var loginSource: WebLoginSource?
@@ -310,6 +315,8 @@ final class GlassesProbe: NSObject, ObservableObject {
                 self.setSession("Finishing link setup…")
                 try self.awaitTheirEndLinkSetup(ble)
                 DispatchQueue.main.async { self.ready = true; self.sessionState = "Connected as owner ✅"; self.note("Session READY") }
+                // Subscribe to svc28 device-state so the glasses push battery/wear/etc.
+                try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
                 self.pumpSession(ble)
             } catch {
                 DispatchQueue.main.async {
@@ -350,6 +357,16 @@ final class GlassesProbe: NSObject, ObservableObject {
                     self.glassesModel = productName(productId(deviceInfo.build)) ?? (deviceInfo.model.isEmpty ? "Meta glasses" : deviceInfo.model)
                     self.glassesSerial = deviceInfo.serial
                     self.glassesFirmware = (firmware?.isEmpty == false ? firmware : deviceInfo.wearablesRelease)
+                }
+            }
+            // svc28 device-state pushes (types 2005-2044) carry battery, wear, case, etc. Merge into the running state.
+            if isDeviceStateType(info.messageType), let merged = try? decodeDeviceStatePush(message.payload, display: false, base: deviceState) {
+                deviceState = merged
+                DispatchQueue.main.async {
+                    self.batteryPercent = merged.battery.map { $0.percent }
+                    self.batteryCharging = merged.battery?.charging ?? false
+                    self.worn = merged.worn
+                    self.caseBatteryPercent = merged.caseBattery?.percent
                 }
             }
             DispatchQueue.main.async {
