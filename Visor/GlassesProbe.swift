@@ -7,6 +7,12 @@ let metaLeService = CBUUID(string: "FD5F")
 let metaPsmCharacteristic = CBUUID(string: "05ACBE9F-6F61-4CA9-80BF-C8BBB52991C0")
 let metaDefaultPsm: CBL2CAPPSM = 0x80
 
+/// Port of parsePsm: 16-bit little-endian words (e.g. `00 00 81 00`); the word in the LE dynamic range, else the fixed one.
+func parsePsm(_ value: [UInt8]) -> CBL2CAPPSM? {
+    let words = stride(from: 0, to: value.count / 2 * 2, by: 2).map { CBL2CAPPSM(value[$0]) | (CBL2CAPPSM(value[$0 + 1]) << 8) }
+    return words.first { (0x80...0xFF).contains($0) } ?? words.first { (0x01...0x7F).contains($0) }
+}
+
 struct FoundGlasses: Identifiable {
     let id: UUID
     let name: String
@@ -146,11 +152,7 @@ extension GlassesProbe: CBPeripheralDelegate {
         }
         let bytes = [UInt8](characteristic.value ?? Data())
         note("PSM characteristic: \(bytes.map { String(format: "%02X", $0) }.joined(separator: " "))")
-        // Little-endian 16-bit, as Android reads it; fall back to the default.
-        var psm = metaDefaultPsm
-        if bytes.count >= 2 { psm = CBL2CAPPSM(bytes[0]) | (CBL2CAPPSM(bytes[1]) << 8) }
-        else if bytes.count == 1 { psm = CBL2CAPPSM(bytes[0]) }
-        openChannel(psm == 0 ? metaDefaultPsm : psm)
+        openChannel(parsePsm(bytes) ?? metaDefaultPsm)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
