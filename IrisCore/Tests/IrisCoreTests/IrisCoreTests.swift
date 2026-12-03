@@ -1,7 +1,19 @@
+import Compression
 import CryptoKit
 import Security
 import XCTest
 @testable import IrisCore
+
+/// Inflate a raw DEFLATE stream with Apple's Compression framework — an independent check on Gzip's stored blocks.
+private func inflateRawDeflate(_ deflate: [UInt8], expectedSize: Int) -> [UInt8] {
+    var dst = [UInt8](repeating: 0, count: max(expectedSize, 1) + 64)
+    let written = dst.withUnsafeMutableBufferPointer { out in
+        deflate.withUnsafeBufferPointer { src in
+            compression_decode_buffer(out.baseAddress!, out.count, src.baseAddress!, deflate.count, nil, COMPRESSION_ZLIB)
+        }
+    }
+    return Array(dst[0..<written])
+}
 
 private func bytes(_ hex: String) -> [UInt8] {
     var out: [UInt8] = []
@@ -393,6 +405,28 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertEqual(fields.bytes(1), Array(SHA256.hash(data: Data(key.publicKey64))))
         XCTAssertEqual(fields.bytes(2).count, 64, "field 2 is the 64-byte signature")
         XCTAssertEqual(fields.varint(3), UInt64(resignProvisioningCapabilities))
+    }
+
+    // MARK: gzip (milestone 3, part 3a)
+
+    func testCrc32MatchesPython() throws {
+        XCTAssertEqual(CRC32.checksum([]), 0)
+        XCTAssertEqual(CRC32.checksum(Array("hello".utf8)), 0x3610_a686)
+        XCTAssertEqual(CRC32.checksum(Array("The quick brown fox".utf8)), 0xb745_74de)
+    }
+
+    func testGzipFramingAndInflates() throws {
+        for data in [[UInt8](), Array("café → pair_request body".utf8), [UInt8](repeating: 0x5A, count: 70_000)] {
+            let gz = Gzip.compress(data)
+            XCTAssertEqual(Array(gz[0..<3]), [0x1F, 0x8B, 0x08], "gzip magic + deflate method")
+            let n = gz.count
+            let crc = UInt32(gz[n - 8]) | UInt32(gz[n - 7]) << 8 | UInt32(gz[n - 6]) << 16 | UInt32(gz[n - 5]) << 24
+            let isize = UInt32(gz[n - 4]) | UInt32(gz[n - 3]) << 8 | UInt32(gz[n - 2]) << 16 | UInt32(gz[n - 1]) << 24
+            XCTAssertEqual(crc, CRC32.checksum(data))
+            XCTAssertEqual(Int(isize), data.count)
+            // The DEFLATE body between header (10) and trailer (8) inflates back to the original.
+            XCTAssertEqual(inflateRawDeflate(Array(gz[10..<(n - 8)]), expectedSize: data.count), data)
+        }
     }
 
     // MARK: receipts and ordered JSON (milestone 3, part 2)
