@@ -34,6 +34,9 @@ final class GlassesProbe: NSObject, ObservableObject {
     @Published var ownerResult: String?
     @Published var ready = false
     @Published var sessionState = ""
+    @Published var glassesModel: String?
+    @Published var glassesSerial: String?
+    @Published var glassesFirmware: String?
 
     /// Set by the app so ownership setup can get a Meta token. When nil, ownership is disabled.
     var loginSource: WebLoginSource?
@@ -339,6 +342,16 @@ final class GlassesProbe: NSObject, ObservableObject {
             let message: DataXMessage
             do { message = try ble.receive(timeoutMs: 600_000, onSlow: nil) } catch { break }
             let info = message.info
+            // svc100 peer_build_info: the glasses push their identity. Surface model/serial/firmware.
+            if info.serviceId == svcPeerBuildInfo, info.messageType == peerDeviceInfoType,
+               let deviceInfo = try? decodePeerDeviceInfo(message.payload) {
+                let firmware = parseBuild(deviceInfo.build)?.firmware
+                DispatchQueue.main.async {
+                    self.glassesModel = productName(productId(deviceInfo.build)) ?? (deviceInfo.model.isEmpty ? "Meta glasses" : deviceInfo.model)
+                    self.glassesSerial = deviceInfo.serial
+                    self.glassesFirmware = (firmware?.isEmpty == false ? firmware : deviceInfo.wearablesRelease)
+                }
+            }
             DispatchQueue.main.async {
                 self.note("← svc \(info.serviceId) type 0x\(String(info.messageType, radix: 16)), \(message.payload.count) bytes")
             }

@@ -72,6 +72,11 @@ struct ProbeView: View {
                 Button("Connect as owner · \(glasses.name)") { probe.connectAsOwner(glasses) }
                     .disabled(probe.ready)
             }
+            if let model = probe.glassesModel {
+                LabeledContent("Model", value: model)
+                if let serial = probe.glassesSerial, !serial.isEmpty { LabeledContent("Serial", value: serial) }
+                if let firmware = probe.glassesFirmware, !firmware.isEmpty { LabeledContent("Firmware", value: firmware) }
+            }
         }
         if let step = probe.ownerStep {
             HStack { ProgressView(); Text(step).foregroundStyle(.secondary) }
