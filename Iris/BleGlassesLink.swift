@@ -65,6 +65,16 @@ final class BleGlassesLink: GlassesLink {
         for frame in frames { write(frame) }
     }
 
+    /// Send a message on a service's own channel (opening it the first time). Used to subscribe to svc28.
+    func send(serviceId: Int, messageType: Int, payload: [UInt8]) throws {
+        connectionLock.lock()
+        let frames: [[UInt8]]
+        do { frames = try connection.sendOnService(serviceId, messageType: messageType, payload) }
+        catch { connectionLock.unlock(); throw error }
+        connectionLock.unlock()
+        for frame in frames { write(frame) }
+    }
+
     func sendStatus(channelId: Int, errorId: Int) throws {
         connectionLock.lock()
         let frames = connection.sendStatus(channelId, errorId: errorId)
