@@ -108,6 +108,10 @@ func authPost(_ url: String, _ fields: [(String, String)], authorization: String
 public struct AuthorizeRequest {
     public let url: String
     public let state: String
+    public init(url: String, state: String) {
+        self.url = url
+        self.state = state
+    }
 }
 
 /// The auth code for an FRLA. Returns the token string; throws `TokenError` otherwise.

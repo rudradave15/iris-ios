@@ -3,3 +3,6 @@
 build/
 Payload/
 *.ipa
+
+# Local secrets (Meta client tokens) — never commit
+Config/Secrets.xcconfig

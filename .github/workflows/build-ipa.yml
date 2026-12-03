@@ -29,11 +29,17 @@ jobs:
           xcodegen generate
 
       - name: Build (unsigned)
+        # The Meta client tokens come from repository secrets, passed as build settings (never committed).
+        # If a secret is unset the value is empty: the app still builds, but Meta sign-in is disabled.
+        env:
+          META_AR_TOKEN: ${{ secrets.META_AR_TOKEN }}
+          META_HW_TOKEN: ${{ secrets.META_HW_TOKEN }}
         run: |
           xcodebuild -project Iris.xcodeproj -scheme Iris -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            META_AR_TOKEN="$META_AR_TOKEN" META_HW_TOKEN="$META_HW_TOKEN" \
             build
 
       - name: Package IPA

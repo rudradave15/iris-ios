@@ -4,10 +4,13 @@ import SwiftUI
 @main
 struct IrisApp: App {
     @StateObject private var probe = GlassesProbe()
+    @StateObject private var login = MetaLogin()
 
     var body: some Scene {
         WindowGroup {
-            ProbeView().environmentObject(probe)
+            ProbeView()
+                .environmentObject(probe)
+                .environmentObject(login)
         }
     }
 }
