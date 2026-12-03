@@ -62,7 +62,16 @@ struct ProbeView: View {
 
     @ViewBuilder private var ownershipRows: some View {
         if OwnerStore.isOwner {
-            Label("Iris owns these glasses", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+            Label(probe.ready ? "Connected as owner ✅" : "Iris owns these glasses",
+                  systemImage: probe.ready ? "bolt.horizontal.circle.fill" : "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            if !probe.sessionState.isEmpty && !probe.ready {
+                Text(probe.sessionState).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(probe.found) { glasses in
+                Button("Connect as owner · \(glasses.name)") { probe.connectAsOwner(glasses) }
+                    .disabled(probe.ready)
+            }
         }
         if let step = probe.ownerStep {
             HStack { ProgressView(); Text(step).foregroundStyle(.secondary) }
