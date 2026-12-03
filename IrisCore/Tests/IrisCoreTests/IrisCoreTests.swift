@@ -646,6 +646,32 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertEqual(link.statuses.first?.errorId, IdentityStatus.success)
     }
 
+    // MARK: Bloks payload model (milestone 8b)
+
+    func testPayloadParse() throws {
+        let comp = String(UnicodeScalar(0x3000)!)   // a component key (code point ≥ U+3000)
+        // "\t" below is a real tab, which marks a Bloks script attribute.
+        let json = "{\"layout\":{\"bloks_payload\":{"
+            + "\"tree\":{\"\(comp)\":{\"1\":\"hello\"}},"
+            + "\"action\":\"\t(e1 1)\","
+            + "\"ft\":{\"s1\":\"\t(e2 2)\"},"
+            + "\"data\":[{\"id\":\"v1\",\"type\":\"ls\",\"data\":{\"initial\":\"x\"}}],"
+            + "\"props\":[{\"name\":\"p\",\"id\":\"pid\"}]"
+            + "}}}"
+        let payload = try Payload.parse(json)
+        XCTAssertEqual(payload.tree?.type, 0x3000)
+        XCTAssertEqual(payload.tree?[49]?.asString, "hello")   // attr key "1" → char code 49
+        XCTAssertNotNil(payload.action)
+        XCTAssertNotNil(payload.scripts["s1"])
+        XCTAssertEqual(payload.variables.count, 1)
+        XCTAssertEqual(payload.variables.first?.id, "v1")
+        XCTAssertEqual(payload.variables.first?.type, "ls")
+        XCTAssertEqual(payload.variables.first?.initial?.asString, "x")
+        XCTAssertEqual(payload.props["p"], "pid")
+        // The action's script parses to a call to function e1.
+        guard case .call = try XCTUnwrap(payload.action).expr() else { return XCTFail("action not a call") }
+    }
+
     // MARK: Bloks foundation (milestone 8a)
 
     func testLispyParse() throws {
