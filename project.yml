@@ -18,6 +18,9 @@ targets:
     sources: [Iris]
     dependencies:
       - package: IrisCore
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
     info:
       path: Iris/Info.plist
       properties:
@@ -27,6 +30,9 @@ targets:
         NSBluetoothAlwaysUsageDescription: Iris talks to your Meta glasses over Bluetooth.
         NSLocalNetworkUsageDescription: Iris imports photos and videos from your glasses over Wi-Fi.
         UIBackgroundModes: [bluetooth-central]
+        # Baked from the META_* build settings (Config/Base.xcconfig or the CI command line).
+        MetaARToken: $(META_AR_TOKEN)
+        MetaHWToken: $(META_HW_TOKEN)
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rudradave15.iris

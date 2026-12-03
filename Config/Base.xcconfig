@@ -1,0 +1,18 @@
+// Build settings for Iris.
+//
+// The Meta client tokens are NOT in this repo. They default to empty here; the app builds and runs
+// without them, but the Meta login and (later) the ownership step fail. Supply them one of two ways:
+//
+//   Local dev: copy Config/Secrets.example.xcconfig to Config/Secrets.xcconfig and fill it in.
+//              Secrets.xcconfig is git-ignored and must never be committed.
+//   CI:        the build passes META_AR_TOKEN on the xcodebuild command line from a repo secret,
+//              which overrides the empty default below (and handles tokens containing '/').
+//
+// These are the official Meta AI app's own client tokens (HW|, AR|, FRL| strings), the same ones
+// Visor uses. Extract them from the Meta AI app yourself.
+
+META_AR_TOKEN =
+META_HW_TOKEN =
+
+// Optional local overrides. The '?' means the build does not fail when the file is absent (CI).
+#include? "Secrets.xcconfig"

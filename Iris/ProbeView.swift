@@ -3,10 +3,15 @@ import SwiftUI
 
 struct ProbeView: View {
     @EnvironmentObject var probe: GlassesProbe
+    @EnvironmentObject var login: MetaLogin
+    @State private var showingLogin = false
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Meta account") {
+                    metaAccountRow
+                }
                 Section("Status") {
                     Text(probe.state).font(.headline)
                     check("Bluetooth channel", probe.channelOpen)
@@ -44,6 +49,31 @@ struct ProbeView: View {
             .toolbar {
                 Button("Scan") { probe.refresh() }
                 ShareLink(item: probe.logText) { Image(systemName: "square.and.arrow.up") }
+            }
+            .sheet(isPresented: $showingLogin) {
+                MetaLoginView().environmentObject(login)
+            }
+        }
+    }
+
+    @ViewBuilder private var metaAccountRow: some View {
+        switch login.status {
+        case .loggedIn:
+            check("Signed in to Meta", true)
+            Button("Sign out", role: .destructive) { login.logOut() }
+        case .working:
+            HStack { ProgressView(); Text("Signing in…").foregroundStyle(.secondary) }
+        default:
+            if !login.tokenConfigured {
+                Label("No Meta token in this build", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                Text("This build was made without the AR| client token, so Meta sign-in is disabled.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button("Sign in to Meta") { showingLogin = true }
+                if case .failed(let why) = login.status {
+                    Text(why).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                }
             }
         }
     }
