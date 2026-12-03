@@ -29,13 +29,16 @@ public struct Fingerprint {
 
 /// Null without a fingerprint or for one too short to name the device; a missing firmware part reads empty.
 public func parseBuild(_ build: String?) -> Fingerprint? {
-    guard let parts = build?.split(separator: "/", omittingEmptySubsequences: false).map(String.init), parts.count > 2 else { return nil }
-    let release = parts.count > 4 ? parts[4] : nil
+    guard let build else { return nil }
+    let parts = build.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count > 2 else { return nil }
+    let deviceField = parts[2].split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+    let releaseField = parts.count > 4 ? parts[4].split(separator: ":", omittingEmptySubsequences: false).map(String.init) : []
     return Fingerprint(
         product: parts[1],
-        device: String(parts[2].prefix { $0 != ":" }).lowercased(),
-        firmware: release.map { String($0.prefix { $0 != ":" }) } ?? "",
-        type: release.flatMap { r in r.firstIndex(of: ":").map { String(r[r.index(after: $0)...]) } } ?? "user")
+        device: (deviceField.first ?? "").lowercased(),
+        firmware: releaseField.first ?? "",
+        type: releaseField.count > 1 ? releaseField[1] : "user")
 }
 
 /// The Meta app's product ids by the device codename a build fingerprint names.
