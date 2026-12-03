@@ -94,83 +94,93 @@ public final class Payload {
     /// `{"layout":{"bloks_payload":{...}}}`, the JSON string a Bloks query answers with.
     public static func parse(_ bundle: String) throws -> Payload {
         guard let decoded = BloksJson.decode(bundle) else { throw BloksException("payload is not JSON") }
-        return try of(bloksConvert(decoded))
+        return try of(decoded)
     }
 
-    public static func of(_ holder: BloksAny) throws -> Payload {
+    /// `holder` is the RAW decoded JSON. `ft`/`action`/`values`/`embedded`/`props` are read as raw strings; only the
+    /// component trees (`tree`, variable `initial`, `ct`, `templates`) are run through `bloksConvert`.
+    public static func of(_ holder: BVal) throws -> Payload {
         guard let p = holder["layout"]?["bloks_payload"] else { throw BloksException("answer has no layout.bloks_payload") }
-        let scripts: [String: Script] = objectPairs(p["ft"]).reduce(into: [:]) { acc, kv in
-            if case .string(let s) = kv.1 { acc[kv.0] = Script(s) }
+        let scripts: [String: Script] = p["ft"].objectPairs.reduce(into: [:]) { acc, kv in
+            if let s = kv.1.string { acc[kv.0] = Script(s) }
         }
         var embedded: [String: Payload] = [:]
-        for item in arrayItems(p["embedded_payloads"]) {
-            guard let id = item["id"]?.asString, let inner = item["payload"] else { throw BloksException("embedded payload missing id/payload") }
+        for item in p["embedded_payloads"].arrayItems {
+            guard let id = item["id"]?.string, let inner = item["payload"] else { throw BloksException("embedded payload missing id/payload") }
             embedded[id] = try of(.object([("layout", .object([("bloks_payload", inner)]))]))
         }
         var props: [String: String] = [:]
-        for item in arrayItems(p["props"]) {
-            if let name = item["name"]?.asString, let id = item["id"]?.asString { props[name] = id }
+        for item in p["props"].arrayItems {
+            if let name = item["name"]?.string, let id = item["id"]?.string { props[name] = id }
         }
         var values: [String: Script] = [:]
-        for item in arrayItems(p["values"]) {
-            if let id = item["id"]?.asString, let expr = item["expression"]?.asString { values[id] = Script(expr) }
+        for item in p["values"].arrayItems {
+            if let id = item["id"]?.string, let expr = item["expression"]?.string { values[id] = Script(expr) }
         }
         var templates: [String: Node] = [:]
-        for kv in objectPairs(p["templates"]) { if let node = kv.1.asNode { templates[kv.0] = node } }
+        for kv in p["templates"].objectPairs { if let node = bloksConvert(kv.1).asNode { templates[kv.0] = node } }
 
         return Payload(
-            tree: p["tree"]?.asNode,
-            action: p["action"]?.asString.map(Script.init),
-            variables: arrayItems(p["data"]).compactMap(variable),
+            tree: p["tree"].map(bloksConvert)?.asNode,
+            action: p["action"]?.string.map(Script.init),
+            variables: p["data"].arrayItems.compactMap(variable),
             scripts: scripts,
             embedded: embedded,
             props: props,
             values: values,
             constants: constants(p["ct"]),
             templates: templates,
-            componentQueries: arrayItems(p["component_queries"]).map(componentQuery))
+            componentQueries: p["component_queries"].arrayItems.map(componentQuery))
     }
 
-    // MARK: helpers
+    // MARK: helpers (operate on the raw decoded BVal)
 
-    private static func objectPairs(_ value: BloksAny?) -> [(String, BloksAny)] {
-        if case .object(let pairs)? = value { return pairs }
-        return []
-    }
-    private static func arrayItems(_ value: BloksAny?) -> [BloksAny] {
-        if case .array(let items)? = value { return items }
-        return []
-    }
-
-    private static func variable(_ item: BloksAny) -> Variable? {
-        guard let id = item["id"]?.asString else { return nil }
+    private static func variable(_ item: BVal) -> Variable? {
+        guard let id = item["id"]?.string else { return nil }
         let data = item["data"]
         return Variable(
             id: id,
-            type: item["type"]?.asString ?? "",
-            initial: data?["initial"],
-            initialScript: data?["initial_lispy"]?.asString.map(Script.init),
-            key: data?["key"]?.asString,
-            mode: data?["mode"]?.asString)
+            type: item["type"]?.string ?? "",
+            initial: data?["initial"].map(bloksConvert),
+            initialScript: data?["initial_lispy"]?.string.map(Script.init),
+            key: data?["key"]?.string,
+            mode: data?["mode"]?.string)
     }
 
-    private static func componentQuery(_ item: BloksAny) -> ComponentQuery {
+    private static func componentQuery(_ item: BVal) -> ComponentQuery {
         ComponentQuery(
-            target: item["targets"]?["component"]?.asString,
-            appId: item["app_id_expr"]?.asString.map(Script.init),
-            params: item["params"]?.asString.map(Script.init),
-            clientParams: item["client_params"]?.asString.map(Script.init))
+            target: item["targets"]?["component"]?.string,
+            appId: item["app_id_expr"]?.string.map(Script.init),
+            params: item["params"]?.string.map(Script.init),
+            clientParams: item["client_params"]?.string.map(Script.init))
     }
 
-    private static func constants(_ value: BloksAny?) -> [String: BloksAny] {
-        if case .object(let pairs)? = value { return pairs.reduce(into: [:]) { $0[$1.0] = $1.1 } }
+    private static func constants(_ value: BVal?) -> [String: BloksAny] {
+        if case .object(let pairs)? = value { return pairs.reduce(into: [:]) { $0[$1.0] = bloksConvert($1.1) } }
         if case .array(let items)? = value {
             return items.reduce(into: [:]) { acc, item in
-                if let name = (item["name"] ?? item["id"])?.asString { acc[name] = item["value"] ?? .null }
+                if let name = (item["name"] ?? item["id"])?.string { acc[name] = bloksConvert(item["value"] ?? .null) }
             }
         }
         return [:]
     }
+}
+
+extension BVal {
+    var string: String? { if case .string(let s) = self { return s } else { return nil } }
+    var arrayItems: [BVal] { if case .array(let a) = self { return a } else { return [] } }
+    var objectPairs: [(String, BVal)] { if case .object(let p) = self { return p } else { return [] } }
+    subscript(_ key: String) -> BVal? {
+        if case .object(let pairs) = self { return pairs.first { $0.0 == key }?.1 }
+        return nil
+    }
+}
+
+/// `p["x"].arrayItems` etc. also work when the optional chain yields nil.
+extension Optional where Wrapped == BVal {
+    var arrayItems: [BVal] { self?.arrayItems ?? [] }
+    var objectPairs: [(String, BVal)] { self?.objectPairs ?? [] }
+    subscript(_ key: String) -> BVal? { self?[key] }
 }
 
 /// Convert decoded JSON (via BloksJson) into the Bloks payload value model, detecting components and scripts.
