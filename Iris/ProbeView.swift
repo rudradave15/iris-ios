@@ -1,3 +1,4 @@
+// Iris — an iOS port of Visor (github.com/macedonga/visor) by macedonga. AGPL-3.0.
 import SwiftUI
 
 struct ProbeView: View {
@@ -36,7 +37,7 @@ struct ProbeView: View {
                     }
                 }
             }
-            .navigationTitle("Visor · Link test")
+            .navigationTitle("Iris · Link test")
             .toolbar {
                 Button("Scan") { probe.refresh() }
                 ShareLink(item: probe.log.reversed().joined(separator: "\n")) { Image(systemName: "square.and.arrow.up") }

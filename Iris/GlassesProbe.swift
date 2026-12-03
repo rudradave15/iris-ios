@@ -1,3 +1,4 @@
+// Iris — an iOS port of Visor (github.com/macedonga/visor) by macedonga. AGPL-3.0.
 // Phase 1 hardware check: can an iPhone find the glasses and open the same LE L2CAP channel Visor uses on Android?
 // Mirrors core/transport/BluetoothLeTransport.kt: GATT service FD5F holds the PSM, default PSM 0x80.
 import CoreBluetooth
@@ -164,7 +165,7 @@ extension GlassesProbe: CBPeripheralDelegate {
         self.channel = channel
         channelOpen = true
         state = "L2CAP channel open ✅"
-        note(String(format: "L2CAP channel open on PSM 0x%02X — the link Visor needs works on iPhone.", channel.psm))
+        note(String(format: "L2CAP channel open on PSM 0x%02X — the link Iris needs works on iPhone.", channel.psm))
         channel.inputStream.delegate = self
         channel.outputStream.delegate = self
         channel.inputStream.schedule(in: .main, forMode: .default)

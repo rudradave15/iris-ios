@@ -18,7 +18,7 @@ jobs:
 
       - name: Build (unsigned)
         run: |
-          xcodebuild -project Visor.xcodeproj -scheme Visor -configuration Release \
+          xcodebuild -project Iris.xcodeproj -scheme Iris -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
@@ -27,10 +27,10 @@ jobs:
       - name: Package IPA
         run: |
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/Visor.app Payload/
-          zip -qry Visor-unsigned.ipa Payload
+          cp -R build/Build/Products/Release-iphoneos/Iris.app Payload/
+          zip -qry Iris-unsigned.ipa Payload
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Visor-unsigned-ipa
-          path: Visor-unsigned.ipa
+          name: Iris-unsigned-ipa
+          path: Iris-unsigned.ipa

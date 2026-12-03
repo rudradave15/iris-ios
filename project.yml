@@ -1,6 +1,6 @@
-name: Visor
+name: Iris
 options:
-  bundleIdPrefix: com.visorios
+  bundleIdPrefix: com.rudradave15
   deploymentTarget:
     iOS: "17.0"
 settings:
@@ -9,25 +9,25 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
-  Visor:
+  Iris:
     type: application
     platform: iOS
-    sources: [Visor]
+    sources: [Iris]
     info:
-      path: Visor/Info.plist
+      path: Iris/Info.plist
       properties:
-        CFBundleDisplayName: Visor
+        CFBundleDisplayName: Iris
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSBluetoothAlwaysUsageDescription: Visor talks to your Meta glasses over Bluetooth.
-        NSLocalNetworkUsageDescription: Visor imports photos and videos from your glasses over Wi-Fi.
+        NSBluetoothAlwaysUsageDescription: Iris talks to your Meta glasses over Bluetooth.
+        NSLocalNetworkUsageDescription: Iris imports photos and videos from your glasses over Wi-Fi.
         UIBackgroundModes: [bluetooth-central]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.visorios.visor
+        PRODUCT_BUNDLE_IDENTIFIER: com.rudradave15.iris
         TARGETED_DEVICE_FAMILY: "1"
 schemes:
-  Visor:
+  Iris:
     build:
       targets:
-        Visor: all
+        Iris: all
