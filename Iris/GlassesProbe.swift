@@ -32,10 +32,13 @@ final class GlassesProbe: NSObject, ObservableObject {
     @Published var decryptedOk = false
     @Published var ownerStep: String?
     @Published var ownerResult: String?
+    @Published var ready = false
+    @Published var sessionState = ""
 
     /// Set by the app so ownership setup can get a Meta token. When nil, ownership is disabled.
     var loginSource: WebLoginSource?
     private var ownershipMode = false
+    private var sessionMode = false
     private var bleLink: BleGlassesLink?
 
     private var central: CBCentralManager!
@@ -122,6 +125,7 @@ final class GlassesProbe: NSObject, ObservableObject {
         link = nil
         bleLink?.fail(ProvisioningError("the link to the glasses closed"))
         bleLink = nil
+        ready = false
         outbox = []
         endSent = false
         assembler.encrypted = false
@@ -169,6 +173,8 @@ final class GlassesProbe: NSObject, ObservableObject {
             note("Handshake done: \(what)")
             if ownershipMode {
                 startOwnership()
+            } else if sessionMode {
+                startOwnerSession()
             } else if let link, !endSent {
                 // Link test: Visor runs svc36 trust here; this skips it and sends EndLinkSetup, which Visor also
                 // sends when trust fails. The glasses answer with their own.
@@ -177,7 +183,7 @@ final class GlassesProbe: NSObject, ObservableObject {
                 link.endLinkSetup().forEach(send)
             }
         case .message(let info, let payload, let raw):
-            if ownershipMode, let bleLink {
+            if (ownershipMode || sessionMode), let bleLink {
                 bleLink.ingest(raw: raw)
                 return
             }
@@ -265,6 +271,81 @@ final class GlassesProbe: NSObject, ObservableObject {
         case .finishChangeOwner: return "Finishing up…"
         }
     }
+
+    // MARK: owner session (connect once Iris owns the glasses)
+
+    /// Connect as the owner: handshake, prove ownership with the stored key, finish link setup, stay ready.
+    func connectAsOwner(_ g: FoundGlasses) {
+        sessionMode = true
+        ready = false
+        sessionState = "Connecting…"
+        connect(g)
+    }
+
+    private func startOwnerSession() {
+        guard let link, let key = OwnerStore.loadKey(), let binding = link.binding else {
+            sessionState = "Iris isn't the owner yet — run ownership setup first."
+            sessionMode = false
+            return
+        }
+        let ble = BleGlassesLink(link: link) { frame in
+            DispatchQueue.main.async { self.send(frame) }
+        }
+        bleLink = ble
+        let txChallenge = handshakeTxChallenge(glChallenge: binding.glChallenge, mySeed: binding.mySeed,
+                                               glReqPub: binding.glReqPub, myPub: binding.myPub)
+        setSession("Proving ownership…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let trust = try runTrustExchange(link: ble, txChallenge: txChallenge,
+                                                 credentials: TrustCredentials(privateKeyPem: key.pem, appPublicKey64: key.publicKey64))
+                DispatchQueue.main.async {
+                    self.note("Trust: tx=\(trust.txOk) rx=\(trust.rxOk) refusal=\(trust.refusal.map { "0x\(String($0, radix: 16))" } ?? "none")")
+                    // Our EndLinkSetup, sent on the main thread where the output stream lives.
+                    if let l = self.link { l.endLinkSetup().forEach(self.send) }
+                }
+                self.setSession("Finishing link setup…")
+                try self.awaitTheirEndLinkSetup(ble)
+                DispatchQueue.main.async { self.ready = true; self.sessionState = "Connected as owner ✅"; self.note("Session READY") }
+                self.pumpSession(ble)
+            } catch {
+                DispatchQueue.main.async {
+                    self.ready = false
+                    self.sessionState = "✗ \(error)"
+                    self.note("Owner session failed: \(error)")
+                    self.sessionMode = false
+                }
+            }
+        }
+    }
+
+    private func awaitTheirEndLinkSetup(_ ble: BleGlassesLink) throws {
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            let message = try ble.receive(timeoutMs: 10_000, onSlow: nil)
+            let info = message.info
+            if info.messageType == LinkSetupMsgType.endLinkSetup && !info.hasError {
+                try ble.sendStatus(channelId: DataXConnection.mirror(info.channelId), errorId: IdentityStatus.success)
+                return
+            }
+            // Ignore anything else that arrives before their EndLinkSetup.
+        }
+        throw ProvisioningError("the glasses did not send their EndLinkSetup")
+    }
+
+    /// The READY message loop: for now it logs each service message; feature handlers hook in here next.
+    private func pumpSession(_ ble: BleGlassesLink) {
+        while true {
+            let message: DataXMessage
+            do { message = try ble.receive(timeoutMs: 600_000, onSlow: nil) } catch { break }
+            let info = message.info
+            DispatchQueue.main.async {
+                self.note("← svc \(info.serviceId) type 0x\(String(info.messageType, radix: 16)), \(message.payload.count) bytes")
+            }
+        }
+    }
+
+    private func setSession(_ text: String) { DispatchQueue.main.async { self.sessionState = text } }
 }
 
 extension GlassesProbe: CBCentralManagerDelegate {
