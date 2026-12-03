@@ -12,6 +12,9 @@ struct ProbeView: View {
                 Section("Meta account") {
                     metaAccountRow
                 }
+                Section("Ownership") {
+                    ownershipRows
+                }
                 Section("Status") {
                     Text(probe.state).font(.headline)
                     check("Bluetooth channel", probe.channelOpen)
@@ -53,6 +56,30 @@ struct ProbeView: View {
             .sheet(isPresented: $showingLogin) {
                 MetaLoginView().environmentObject(login)
             }
+            .onAppear { probe.loginSource = login.source }
+        }
+    }
+
+    @ViewBuilder private var ownershipRows: some View {
+        if OwnerStore.isOwner {
+            Label("Iris owns these glasses", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+        }
+        if let step = probe.ownerStep {
+            HStack { ProgressView(); Text(step).foregroundStyle(.secondary) }
+        }
+        if let result = probe.ownerResult {
+            Text(result).textSelection(.enabled)
+        }
+        if login.status == .loggedIn {
+            if probe.found.isEmpty {
+                Text("Scan for your glasses first.").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(probe.found) { glasses in
+                Button("Make Iris the owner of \(glasses.name)") { probe.makeOwner(glasses) }
+                    .disabled(probe.ownerStep != nil)
+            }
+        } else {
+            Text("Sign in to Meta above to transfer ownership.").font(.caption).foregroundStyle(.secondary)
         }
     }
 

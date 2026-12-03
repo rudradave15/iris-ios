@@ -1,0 +1,97 @@
+// Iris — an iOS port of Visor (github.com/macedonga/visor) by macedonga. AGPL-3.0.
+// Adapts an open, handshaked SecureLink to IrisCore's GlassesLink: the ownership flow runs on a background queue
+// and blocks in receive(); the BLE stream delegate (main thread) feeds decrypted svc36 messages in and signals it.
+import Foundation
+import IrisCore
+
+final class BleGlassesLink: GlassesLink {
+    private let connection: DataXConnection
+    private let write: ([UInt8]) -> Void
+    // One lock guards DataXConnection, whose tx (send) and rx (ingest) run on different threads.
+    private let connectionLock = NSLock()
+
+    private let condition = NSCondition()
+    private var inbox: [DataXMessage] = []
+    private var failure: Error?
+    private var firstSendChannels: Set<Int> = []
+
+    init(link: SecureLink, write: @escaping ([UInt8]) -> Void) {
+        self.connection = DataXConnection(link: link)
+        self.write = write
+    }
+
+    // MARK: fed by the BLE stream delegate (main thread)
+
+    /// Decode one decrypted frame's raw plaintext (`SecureLink.Output.message` raw) and enqueue its svc36 messages.
+    func ingest(raw: [UInt8]) {
+        connectionLock.lock()
+        let messages = (try? connection.ingest(raw)) ?? []
+        connectionLock.unlock()
+        guard !messages.isEmpty else { return }
+        condition.lock()
+        inbox += messages
+        condition.signal()
+        condition.unlock()
+    }
+
+    /// The link dropped; unblock any waiting receive with this error.
+    func fail(_ error: Error) {
+        condition.lock()
+        failure = failure ?? error
+        condition.signal()
+        condition.unlock()
+    }
+
+    // MARK: GlassesLink (driven by the flow on a background queue)
+
+    func openIdentityChannel() -> Int {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        return connection.openChannel(ServiceIds.identity)
+    }
+
+    func send(channelId: Int, messageType: Int, payload: [UInt8]) throws {
+        connectionLock.lock()
+        let first = !firstSendChannels.contains(channelId)
+        firstSendChannels.insert(channelId)
+        let frames: [[UInt8]]
+        do {
+            frames = try connection.send(channelId, payload, messageType: messageType,
+                                         serviceId: first ? ServiceIds.identity : nil)
+        } catch {
+            connectionLock.unlock()
+            throw error
+        }
+        connectionLock.unlock()
+        for frame in frames { write(frame) }
+    }
+
+    func sendStatus(channelId: Int, errorId: Int) throws {
+        connectionLock.lock()
+        let frames = connection.sendStatus(channelId, errorId: errorId)
+        connectionLock.unlock()
+        for frame in frames { write(frame) }
+    }
+
+    func receive(timeoutMs: Int, onSlow: (() -> Void)?) throws -> DataXMessage {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        let slowAt = Date().addingTimeInterval(3)
+        var slowFired = false
+
+        condition.lock()
+        defer { condition.unlock() }
+        while inbox.isEmpty {
+            if let failure { throw failure }
+            let now = Date()
+            if now >= deadline { throw ProvisioningError("timed out waiting for the glasses") }
+            if !slowFired, let onSlow, now >= slowAt {
+                slowFired = true
+                condition.unlock()
+                onSlow()
+                condition.lock()
+                continue
+            }
+            condition.wait(until: slowFired ? deadline : min(deadline, slowAt))
+        }
+        return inbox.removeFirst()
+    }
+}
