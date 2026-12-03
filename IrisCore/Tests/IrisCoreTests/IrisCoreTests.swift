@@ -395,6 +395,40 @@ final class IrisCoreTests: XCTestCase {
         XCTAssertEqual(fields.varint(3), UInt64(resignProvisioningCapabilities))
     }
 
+    // MARK: receipts and ordered JSON (milestone 3, part 2)
+
+    func testPyJsonDumpsMatchesPython() throws {
+        XCTAssertEqual(
+            pyJsonDumps(.object([("device_nonce", .string("QUJD")), ("app_pubkey", .string("eHk=")), ("secondary_cert", .string(""))])),
+            #"{"device_nonce": "QUJD", "app_pubkey": "eHk=", "secondary_cert": ""}"#)
+        XCTAssertEqual(
+            pyJsonDumps(.object([("k", .string("a\"b\\c")), ("n", .number("5")), ("b", .bool(true)), ("z", .null), ("u", .string("café→"))])),
+            #"{"k": "a\"b\\c", "n": 5, "b": true, "z": null, "u": "café→"}"#)
+        XCTAssertEqual(
+            pyJsonDumps(.object([("arr", .array([.number("1"), .string("two"), .bool(false)]))])),
+            #"{"arr": [1, "two", false]}"#)
+    }
+
+    func testReceiptRoundTrip() throws {
+        let body = Array(#"{"serial": "ABC123"}"#.utf8)
+        let receipt = Receipt(signature: [1, 2, 3, 4], bodyJson: body)
+        let decoded = try Receipt.decode(receipt.encode())
+        XCTAssertEqual(decoded.signature, [1, 2, 3, 4])
+        XCTAssertEqual(decoded.bodyJson, body)
+        XCTAssertEqual(decoded.info?.text("serial"), "ABC123")
+    }
+
+    func testDeviceIdentityDecode() throws {
+        // Fields may arrive in any order; field 4 (a flag) is ignored.
+        let message = Wire.fieldBytes(2, Array("SN-9".utf8)) + Wire.fieldBytes(1, [0xDE, 0xAD])
+            + Wire.fieldVarint(4, 1) + Wire.fieldBytes(5, [0xBE, 0xEF]) + Wire.fieldBytes(3, [0x11])
+        let identity = try DeviceIdentity.decode(message)
+        XCTAssertEqual(identity.certDer, [0xDE, 0xAD])
+        XCTAssertEqual(identity.serial, "SN-9")
+        XCTAssertEqual(identity.registration, [0x11])
+        XCTAssertEqual(identity.secondaryCert, [0xBE, 0xEF])
+    }
+
     func testWithTokenRetriesOnSessionEnded() throws {
         let transport = HttpPostFunc { url, _, _ in
             url.hasSuffix("/login") ? json(#"{"access_token":"AR-fresh"}"#) : json(#"{"access_token":"FRLA","user_id":"7"}"#)
