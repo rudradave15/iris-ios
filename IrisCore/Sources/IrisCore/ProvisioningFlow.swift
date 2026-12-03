@@ -40,7 +40,7 @@ public func runChangeOwner(link: GlassesLink, backend: PairingBackend, appPubkey
     let channel = link.openIdentityChannel()
     let mirror = DataXConnection.mirror(channel)
 
-    func await(_ expected: Int, timeoutMs: Int = stepTimeoutMillis, onSlow: (() -> Void)? = nil) throws -> [UInt8] {
+    func awaitReply(_ expected: Int, timeoutMs: Int = stepTimeoutMillis, onSlow: (() -> Void)? = nil) throws -> [UInt8] {
         while true {
             let message = try link.receive(timeoutMs: timeoutMs, onSlow: onSlow)
             let info = message.info
@@ -56,7 +56,7 @@ public func runChangeOwner(link: GlassesLink, backend: PairingBackend, appPubkey
 
     onStep(.identity)
     try link.send(channelId: channel, messageType: IdentityMsgType.identityRequest, payload: [])
-    let identity = try DeviceIdentity.decode(try await(IdentityMsgType.identityResponse))
+    let identity = try DeviceIdentity.decode(try awaitReply(IdentityMsgType.identityResponse))
     // Meta's pair_request needs the certificate; glasses Meta never registered may send only a registration package.
     if identity.certDer.isEmpty {
         throw ProvisioningError("the glasses sent no device certificate, and a registration package of \(identity.registration.count) bytes")
@@ -64,7 +64,7 @@ public func runChangeOwner(link: GlassesLink, backend: PairingBackend, appPubkey
 
     onStep(.skipChallenge)
     try link.send(channelId: channel, messageType: IdentityMsgType.skipChallenge, payload: [])
-    let nonce = try Wire.parse(try await(IdentityMsgType.skipChallengeAck)).bytes(1)
+    let nonce = try Wire.parse(try awaitReply(IdentityMsgType.skipChallengeAck)).bytes(1)
 
     onStep(.pairRequest)
     let pending = try backend.pairRequest(certDer: identity.certDer, serial: identity.serial, deviceNonce: nonce,
@@ -73,7 +73,7 @@ public func runChangeOwner(link: GlassesLink, backend: PairingBackend, appPubkey
     onStep(.startChangeOwner)
     try link.send(channelId: channel, messageType: IdentityMsgType.startChangeOwnerReq, payload: pending.encode())
     // Some glasses ack the skip and still answer only after a press of their button.
-    let devicePending = try Receipt.decode(try await(IdentityMsgType.startChangeOwnerResp,
+    let devicePending = try Receipt.decode(try awaitReply(IdentityMsgType.startChangeOwnerResp,
                                                       timeoutMs: pressTimeoutMillis, onSlow: { onStep(.pressButton) }))
 
     onStep(.pair)
@@ -81,6 +81,6 @@ public func runChangeOwner(link: GlassesLink, backend: PairingBackend, appPubkey
 
     onStep(.finishChangeOwner)
     try link.send(channelId: channel, messageType: IdentityMsgType.finishChangeOwnerReq, payload: final.encode())
-    _ = try await(IdentityMsgType.finishChangeOwnerResp)
+    _ = try awaitReply(IdentityMsgType.finishChangeOwnerResp)
     return Changed(receipt: final, identity: identity)
 }
