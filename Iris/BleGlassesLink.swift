@@ -26,7 +26,23 @@ final class BleGlassesLink: GlassesLink {
     func ingest(raw: [UInt8]) {
         connectionLock.lock()
         let messages = (try? connection.ingest(raw)) ?? []
+        // Keep the link alive and refuse the peer services the glasses open toward every companion, exactly as
+        // Visor's GlassesSession does — otherwise the glasses drop the link after a few seconds.
+        var replyFrames: [[UInt8]] = []
+        for message in messages {
+            let channel = message.info.channelId
+            guard DataXConnection.hasOriginatorBit(channel), !message.info.hasError else { continue }
+            let service = message.info.serviceId != 0 ? message.info.serviceId : connection.registry.serviceForInbound(channel)
+            if service == 30 || service == 79 {
+                // svc30 device-peer trust, svc79 constellation auth: SERVICE_NOT_FOUND.
+                replyFrames += connection.sendStatus(DataXConnection.mirror(channel), errorId: 0xC001)
+            } else if service == 4, !message.info.isClosed {
+                // svc4 connection_monitor: confirm the delivery check with a bare OK.
+                replyFrames += connection.sendStatus(DataXConnection.mirror(channel), errorId: 0)
+            }
+        }
         connectionLock.unlock()
+        for frame in replyFrames { write(frame) }
         guard !messages.isEmpty else { return }
         condition.lock()
         inbox += messages
