@@ -35,13 +35,12 @@ final class BleGlassesLink: GlassesLink {
         var replyFrames: [[UInt8]] = []
         for message in messages where sessionReady {
             let channel = message.info.channelId
-            guard DataXConnection.hasOriginatorBit(channel), !message.info.hasError else { continue }
+            guard DataXConnection.hasOriginatorBit(channel), !message.info.hasError, !message.info.isClosed else { continue }
             let service = message.info.serviceId != 0 ? message.info.serviceId : connection.registry.serviceForInbound(channel)
-            if service == 30 || service == 79 {
-                // svc30 device-peer trust, svc79 constellation auth: SERVICE_NOT_FOUND.
-                replyFrames += connection.sendStatus(DataXConnection.mirror(channel), errorId: 0xC001)
-            } else if service == 4, !message.info.isClosed {
-                // svc4 connection_monitor: confirm the delivery check with a bare OK.
+            // svc4 connection_monitor: confirm the delivery check with a bare OK. svc30 (device-peer trust) and
+            // svc79 (constellation auth) are ignored like the link test — refusing them per-frame can loop and peg
+            // the main thread (the glasses re-open on refusal, we refuse again, ...).
+            if service == 4 {
                 replyFrames += connection.sendStatus(DataXConnection.mirror(channel), errorId: 0)
             }
         }
