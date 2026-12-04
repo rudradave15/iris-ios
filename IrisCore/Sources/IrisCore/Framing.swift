@@ -133,4 +133,10 @@ public final class SduAssembler {
     }
 
     public var buffered: Int { buffer.count }
+
+    /// The first `n` buffered bytes, for diagnostics when the stream can't be cut into a frame.
+    public func peek(_ n: Int) -> [UInt8] { Array(buffer.prefix(n)) }
+
+    /// What `next()` thinks the frame at the head needs, for diagnostics (nil = needs more bytes to even tell).
+    public func pendingFrameLength() -> Int? { Sdu.length(buffer[...], encrypted: encrypted) }
 }

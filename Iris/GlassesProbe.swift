@@ -68,6 +68,7 @@ final class GlassesProbe: NSObject, ObservableObject {
     // Heartbeat: logs every 2s regardless of traffic, and re-subscribes if the glasses go silent.
     private var heartbeat: Timer?
     private var sessionMsgCount = 0
+    private var lastStallLog = Date.distantPast
 
     override init() {
         super.init()
@@ -191,6 +192,13 @@ final class GlassesProbe: NSObject, ObservableObject {
             } catch {
                 note("✗ \(error) on a \(sdu.count) byte frame: \(Array(sdu.prefix(16)).hex)")
             }
+        }
+        // Diagnostic: if the assembler is holding bytes it can't cut into a frame, the stream has desynced.
+        // Log the stuck head + the length it computes, rate-limited, so we can see exactly which frame broke it.
+        if ready, assembler.buffered > 0, Date().timeIntervalSince(lastStallLog) >= 2.0 {
+            lastStallLog = Date()
+            let want = assembler.pendingFrameLength().map(String.init) ?? "need-more"
+            note("stall: \(assembler.buffered)B buffered, wants \(want), head=\(assembler.peek(16).hex)")
         }
     }
 
@@ -410,7 +418,7 @@ final class GlassesProbe: NSObject, ObservableObject {
         }
     }
 
-    /// A 2-second heartbeat (on the main run loop): reports liveness, and re-subscribes if the glasses go silent.
+    /// A 2-second heartbeat (on the main run loop): reports liveness — bytes in, messages decoded, current state.
     private func startHeartbeat(_ ble: BleGlassesLink) {
         heartbeat?.invalidate()
         var lastBytes = bytesIn
@@ -421,11 +429,6 @@ final class GlassesProbe: NSObject, ObservableObject {
             lastBytes = self.bytesIn
             let worn = self.worn.map { $0 ? "Y" : "N" } ?? "?"
             self.note("hb: +\(newBytes)B \(msgs) msgs | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
-            // If the glasses went silent, re-send the device-state subscription — they may have missed it.
-            if msgs == 0 {
-                self.note("hb: silent — re-subscribing svc28")
-                try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
-            }
             self.sessionMsgCount = 0
         }
     }
