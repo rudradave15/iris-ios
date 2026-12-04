@@ -327,6 +327,8 @@ final class GlassesProbe: NSObject, ObservableObject {
                 self.setSession("Finishing link setup…")
                 try self.awaitTheirEndLinkSetup(ble)
                 DispatchQueue.main.async { self.ready = true; self.sessionState = "Connected as owner ✅"; self.note("Session READY") }
+                // From now on, keep the link alive (answer svc4, refuse svc30/79).
+                ble.sessionReady = true
                 // Subscribe to svc28 device-state so the glasses push battery/wear/etc.
                 try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
                 self.pumpSession(ble)

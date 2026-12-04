@@ -14,6 +14,9 @@ final class BleGlassesLink: GlassesLink {
     private var inbox: [DataXMessage] = []
     private var failure: Error?
     private var firstSendChannels: Set<Int> = []
+    /// Keepalive/refuse replies only run once the session is READY — exactly like Visor, which answers these only in
+    /// its message pump. Responding during trust/EndLinkSetup setup disrupts it and the glasses drop the link.
+    var sessionReady = false
 
     init(link: SecureLink, write: @escaping ([UInt8]) -> Void) {
         self.connection = DataXConnection(link: link)
@@ -27,9 +30,10 @@ final class BleGlassesLink: GlassesLink {
         connectionLock.lock()
         let messages = (try? connection.ingest(raw)) ?? []
         // Keep the link alive and refuse the peer services the glasses open toward every companion, exactly as
-        // Visor's GlassesSession does — otherwise the glasses drop the link after a few seconds.
+        // Visor's GlassesSession does — otherwise the glasses drop the link after a few seconds. Only after READY,
+        // though: doing it during trust/EndLinkSetup setup disrupts it.
         var replyFrames: [[UInt8]] = []
-        for message in messages {
+        for message in messages where sessionReady {
             let channel = message.info.channelId
             guard DataXConnection.hasOriginatorBit(channel), !message.info.hasError else { continue }
             let service = message.info.serviceId != 0 ? message.info.serviceId : connection.registry.serviceForInbound(channel)
