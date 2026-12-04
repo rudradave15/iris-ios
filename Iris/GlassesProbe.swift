@@ -364,10 +364,15 @@ final class GlassesProbe: NSObject, ObservableObject {
 
     /// The READY message loop: for now it logs each service message; feature handlers hook in here next.
     private func pumpSession(_ ble: BleGlassesLink) {
+        var diagAt = Date()
+        var total = 0, devStateCount = 0
+        var byType: [Int: Int] = [:]
         while true {
             let message: DataXMessage
             do { message = try ble.receive(timeoutMs: 600_000, onSlow: nil) } catch { break }
             let info = message.info
+            total += 1
+            byType[info.messageType, default: 0] += 1
             // svc100 peer_build_info: the glasses push their identity. Surface model/serial/firmware.
             if info.serviceId == svcPeerBuildInfo, info.messageType == peerDeviceInfoType,
                let deviceInfo = try? decodePeerDeviceInfo(message.payload) {
@@ -380,6 +385,7 @@ final class GlassesProbe: NSObject, ObservableObject {
             }
             // svc28 device-state pushes (types 2005-2044) carry battery, wear, case, etc. Merge into the running state.
             if isDeviceStateType(info.messageType), let merged = try? decodeDeviceStatePush(message.payload, display: false, base: deviceState) {
+                devStateCount += 1
                 deviceState = merged
                 // The glasses push device-state many times a second, often unchanged. Only touch the UI on a real
                 // change, or SwiftUI re-renders constantly and the main thread locks up.
@@ -394,9 +400,17 @@ final class GlassesProbe: NSObject, ObservableObject {
                     }
                 }
             }
-            // The glasses push connection-monitor + device-state several times a second; logging every frame floods
-            // the list and freezes the UI. Routine session frames are handled silently (keepalive in BleGlassesLink,
-            // device-state above); nothing is logged per-frame here.
+            // Diagnostic: once per second, summarise the session frame rate and the current decoded state.
+            if Date().timeIntervalSince(diagAt) >= 1.0 {
+                let top = byType.sorted { $0.value > $1.value }.prefix(4)
+                    .map { "0x\(String($0.key, radix: 16)):\($0.value)" }.joined(separator: " ")
+                let worn = deviceState.worn.map { $0 ? "Y" : "N" } ?? "?"
+                let batt = deviceState.battery?.percent.map(String.init) ?? "?"
+                let chg = deviceState.battery?.charging == true ? "Y" : "N"
+                let caseP = deviceState.caseBattery?.percent.map(String.init) ?? "?"
+                note("1s: \(total) msgs (\(devStateCount) devstate) [\(top)] | worn=\(worn) batt=\(batt) chg=\(chg) case=\(caseP)")
+                total = 0; devStateCount = 0; byType = [:]; diagAt = Date()
+            }
         }
     }
 
