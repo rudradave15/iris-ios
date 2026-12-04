@@ -41,6 +41,9 @@ public final class SecureLink {
     private var pending: [[UInt8]] = []
     private var tx: FrameCrypto?
     private var rx: FrameCrypto?
+    // seal() runs the TX cipher; it may be called from several threads (the session pump, keepalive, EndLinkSetup),
+    // so serialize it. The RX cipher (handle/open) is only ever driven from one place and needs no lock.
+    private let sealLock = NSLock()
 
     /// Material the svc36 trust exchange signs over; nil until the handshake is done.
     public private(set) var binding: (glChallenge: [UInt8], mySeed: [UInt8], glReqPub: [UInt8], myPub: [UInt8])?
@@ -130,6 +133,8 @@ public final class SecureLink {
 
     /// A plaintext DataX message as one or more sealed DATA frames.
     public func seal(_ plaintext: [UInt8]) -> [[UInt8]] {
+        sealLock.lock()
+        defer { sealLock.unlock() }
         guard let tx else { preconditionFailure("link not open") }
         var frames: [[UInt8]] = []
         var at = 0
