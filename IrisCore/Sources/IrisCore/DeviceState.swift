@@ -84,7 +84,8 @@ public func decodeDeviceStatePush(_ payload: [UInt8], display: Bool, base: Devic
         let c = try Wire.parse(top.bytes(2))
         let level = int32(c.varint(3))
         let scale = c.varint(7) != 0 ? c.varint(7) : 4
-        let known = (0...Int(scale)).contains(level)
+        // Avoid building a range from an untrusted varint (Int(scale) could trap on a huge value).
+        let known = level >= 0 && UInt64(level) <= scale
         state.caseBattery = CaseBattery(
             known: known, present: boolOf(c.varint(8)), level: level,
             percent: (known && scale == 100) ? level : nil,
