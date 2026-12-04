@@ -65,6 +65,9 @@ final class GlassesProbe: NSObject, ObservableObject {
     // freeze the UI. Setup (handshake/trust/EndLinkSetup) stays on main — moving it off-main delayed sends and the
     // glasses dropped the link. link/bleLink/assembler are touched on main pre-READY, on this queue post-READY.
     private let processingQueue = DispatchQueue(label: "com.rudradave15.iris.ble")
+    // Heartbeat: logs every 2s regardless of traffic, and re-subscribes if the glasses go silent.
+    private var heartbeat: Timer?
+    private var sessionMsgCount = 0
 
     override init() {
         super.init()
@@ -142,6 +145,8 @@ final class GlassesProbe: NSObject, ObservableObject {
         channel = nil
         channelOpen = false
         outbox = []
+        heartbeat?.invalidate()
+        heartbeat = nil
         // link/bleLink/assembler are owned by whichever thread processes frames: main pre-READY, the queue post-READY.
         // Tear them down there to avoid racing an in-flight received().
         let wasReady = ready
@@ -331,7 +336,12 @@ final class GlassesProbe: NSObject, ObservableObject {
                 }
                 self.setSession("Finishing link setup…")
                 try self.awaitTheirEndLinkSetup(ble)
-                DispatchQueue.main.async { self.ready = true; self.sessionState = "Connected as owner ✅"; self.note("Session READY") }
+                DispatchQueue.main.async {
+                    self.ready = true
+                    self.sessionState = "Connected as owner ✅"
+                    self.note("Session READY")
+                    self.startHeartbeat(ble)
+                }
                 // From now on, keep the link alive (answer svc4, refuse svc30/79).
                 ble.sessionReady = true
                 // Subscribe to svc28 device-state so the glasses push battery/wear/etc.
@@ -362,17 +372,15 @@ final class GlassesProbe: NSObject, ObservableObject {
         throw ProvisioningError("the glasses did not send their EndLinkSetup")
     }
 
-    /// The READY message loop: for now it logs each service message; feature handlers hook in here next.
+    /// The READY message loop. Feature handlers hook in here; the heartbeat timer reports liveness.
     private func pumpSession(_ ble: BleGlassesLink) {
-        var diagAt = Date()
-        var total = 0, devStateCount = 0
-        var byType: [Int: Int] = [:]
+        note("Session pump started")
         while true {
             let message: DataXMessage
-            do { message = try ble.receive(timeoutMs: 600_000, onSlow: nil) } catch { break }
+            do { message = try ble.receive(timeoutMs: 600_000, onSlow: nil) }
+            catch { note("Session pump ended: \(error)"); break }
             let info = message.info
-            total += 1
-            byType[info.messageType, default: 0] += 1
+            sessionMsgCount += 1
             // svc100 peer_build_info: the glasses push their identity. Surface model/serial/firmware.
             if info.serviceId == svcPeerBuildInfo, info.messageType == peerDeviceInfoType,
                let deviceInfo = try? decodePeerDeviceInfo(message.payload) {
@@ -385,7 +393,6 @@ final class GlassesProbe: NSObject, ObservableObject {
             }
             // svc28 device-state pushes (types 2005-2044) carry battery, wear, case, etc. Merge into the running state.
             if isDeviceStateType(info.messageType), let merged = try? decodeDeviceStatePush(message.payload, display: false, base: deviceState) {
-                devStateCount += 1
                 deviceState = merged
                 // The glasses push device-state many times a second, often unchanged. Only touch the UI on a real
                 // change, or SwiftUI re-renders constantly and the main thread locks up.
@@ -400,17 +407,26 @@ final class GlassesProbe: NSObject, ObservableObject {
                     }
                 }
             }
-            // Diagnostic: once per second, summarise the session frame rate and the current decoded state.
-            if Date().timeIntervalSince(diagAt) >= 1.0 {
-                let top = byType.sorted { $0.value > $1.value }.prefix(4)
-                    .map { "0x\(String($0.key, radix: 16)):\($0.value)" }.joined(separator: " ")
-                let worn = deviceState.worn.map { $0 ? "Y" : "N" } ?? "?"
-                let batt = (deviceState.battery?.percent).map(String.init) ?? "?"
-                let chg = deviceState.battery?.charging == true ? "Y" : "N"
-                let caseP = (deviceState.caseBattery?.percent).map(String.init) ?? "?"
-                note("1s: \(total) msgs (\(devStateCount) devstate) [\(top)] | worn=\(worn) batt=\(batt) chg=\(chg) case=\(caseP)")
-                total = 0; devStateCount = 0; byType = [:]; diagAt = Date()
+        }
+    }
+
+    /// A 2-second heartbeat (on the main run loop): reports liveness, and re-subscribes if the glasses go silent.
+    private func startHeartbeat(_ ble: BleGlassesLink) {
+        heartbeat?.invalidate()
+        var lastBytes = bytesIn
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, self.ready else { return }
+            let msgs = self.sessionMsgCount
+            let newBytes = self.bytesIn - lastBytes
+            lastBytes = self.bytesIn
+            let worn = self.worn.map { $0 ? "Y" : "N" } ?? "?"
+            self.note("hb: +\(newBytes)B \(msgs) msgs | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
+            // If the glasses went silent, re-send the device-state subscription — they may have missed it.
+            if msgs == 0 {
+                self.note("hb: silent — re-subscribing svc28")
+                try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
             }
+            self.sessionMsgCount = 0
         }
     }
 
