@@ -437,7 +437,9 @@ final class GlassesProbe: NSObject, ObservableObject {
             let newBytes = self.bytesIn - lastBytes
             lastBytes = self.bytesIn
             let worn = self.worn.map { $0 ? "Y" : "N" } ?? "?"
-            self.note("hb: +\(newBytes)B \(msgs) msgs | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
+            let carry = ble.carryState
+            self.note("hb: +\(newBytes)B \(msgs) msgs carry=\(carry.count)B | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
+            if carry.count > 0 { self.note("   carry head=\(carry.head.hex)") }
             self.sessionMsgCount = 0
         }
     }

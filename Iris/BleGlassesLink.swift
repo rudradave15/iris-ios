@@ -54,6 +54,12 @@ final class BleGlassesLink: GlassesLink {
         condition.unlock()
     }
 
+    /// Diagnostic: the DataX reassembly carry (count + head), read under the lock so it can't tear.
+    var carryState: (count: Int, head: [UInt8]) {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        return (connection.carriedBytes, connection.carriedHead)
+    }
+
     /// The link dropped; unblock any waiting receive with this error.
     func fail(_ error: Error) {
         condition.lock()
