@@ -405,9 +405,9 @@ final class GlassesProbe: NSObject, ObservableObject {
                 let top = byType.sorted { $0.value > $1.value }.prefix(4)
                     .map { "0x\(String($0.key, radix: 16)):\($0.value)" }.joined(separator: " ")
                 let worn = deviceState.worn.map { $0 ? "Y" : "N" } ?? "?"
-                let batt = deviceState.battery?.percent.map(String.init) ?? "?"
+                let batt = (deviceState.battery?.percent).map(String.init) ?? "?"
                 let chg = deviceState.battery?.charging == true ? "Y" : "N"
-                let caseP = deviceState.caseBattery?.percent.map(String.init) ?? "?"
+                let caseP = (deviceState.caseBattery?.percent).map(String.init) ?? "?"
                 note("1s: \(total) msgs (\(devStateCount) devstate) [\(top)] | worn=\(worn) batt=\(batt) chg=\(chg) case=\(caseP)")
                 total = 0; devStateCount = 0; byType = [:]; diagAt = Date()
             }
