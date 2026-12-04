@@ -42,6 +42,8 @@ final class GlassesProbe: NSObject, ObservableObject {
     @Published var worn: Bool?
     @Published var caseBatteryPercent: Int?
     private var deviceState = DeviceState()
+    // Touched only on the pump thread: the last values pushed to the UI, so we only re-publish on a real change.
+    private var lastPublished: (battery: Int?, charging: Bool, worn: Bool?, caseBattery: Int?) = (nil, false, nil, nil)
 
     /// Set by the app so ownership setup can get a Meta token. When nil, ownership is disabled.
     var loginSource: WebLoginSource?
@@ -364,11 +366,17 @@ final class GlassesProbe: NSObject, ObservableObject {
             // svc28 device-state pushes (types 2005-2044) carry battery, wear, case, etc. Merge into the running state.
             if isDeviceStateType(info.messageType), let merged = try? decodeDeviceStatePush(message.payload, display: false, base: deviceState) {
                 deviceState = merged
-                DispatchQueue.main.async {
-                    self.batteryPercent = merged.battery.map { $0.percent }
-                    self.batteryCharging = merged.battery?.charging ?? false
-                    self.worn = merged.worn
-                    self.caseBatteryPercent = merged.caseBattery?.percent
+                // The glasses push device-state many times a second, often unchanged. Only touch the UI on a real
+                // change, or SwiftUI re-renders constantly and the main thread locks up.
+                let next = (merged.battery.map { $0.percent }, merged.battery?.charging ?? false, merged.worn, merged.caseBattery?.percent)
+                if next != lastPublished {
+                    lastPublished = next
+                    DispatchQueue.main.async {
+                        self.batteryPercent = next.0
+                        self.batteryCharging = next.1
+                        self.worn = next.2
+                        self.caseBatteryPercent = next.3
+                    }
                 }
             }
             // The glasses push connection-monitor + device-state several times a second; logging every frame floods
