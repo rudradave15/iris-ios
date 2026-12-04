@@ -126,7 +126,11 @@ final class BleGlassesLink: GlassesLink {
                 condition.lock()
                 continue
             }
-            condition.wait(until: slowFired ? deadline : min(deadline, slowAt))
+            // Wait until the slow mark only while an onSlow callback is still pending; otherwise until the real
+            // deadline. Waiting on a slowAt already in the past returns at once and busy-spins, starving ingest's
+            // lock so no message is ever delivered — the cause of the post-snapshot stall (and the on-main freeze).
+            let waitUntil = (onSlow != nil && !slowFired) ? min(deadline, slowAt) : deadline
+            condition.wait(until: waitUntil)
         }
         return inbox.removeFirst()
     }
