@@ -69,6 +69,7 @@ final class GlassesProbe: NSObject, ObservableObject {
     private var heartbeat: Timer?
     private var sessionMsgCount = 0
     private var lastStallLog = Date.distantPast
+    private var lastRxLog = Date.distantPast
 
     override init() {
         super.init()
@@ -222,6 +223,14 @@ final class GlassesProbe: NSObject, ObservableObject {
             }
         case .message(let info, let payload, let raw):
             if (ownershipMode || sessionMode), let bleLink {
+                // Diagnostic (rate-limited): the decrypted frame header. A sane svc/type/len means the cipher is in
+                // sync and the message layer is dropping it; garbage means the rx cipher has desynced after the snapshot.
+                if ready, sessionMode, Date().timeIntervalSince(lastRxLog) >= 1.0 {
+                    lastRxLog = Date()
+                    note(String(format: "rx: ch 0x%04X svc %d type 0x%X len %d raw %dB: %@",
+                                info.channelId, info.serviceId, info.messageType, info.length, raw.count,
+                                Array(raw.prefix(12)).hex))
+                }
                 bleLink.ingest(raw: raw)
                 return
             }
