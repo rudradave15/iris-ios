@@ -61,6 +61,10 @@ final class GlassesProbe: NSObject, ObservableObject {
     private let assembler = SduAssembler()
     private var outbox: [UInt8] = []
     private var endSent = false
+    // After READY, the glasses push device-state at high rate. Process those frames off the main thread so they can't
+    // freeze the UI. Setup (handshake/trust/EndLinkSetup) stays on main — moving it off-main delayed sends and the
+    // glasses dropped the link. link/bleLink/assembler are touched on main pre-READY, on this queue post-READY.
+    private let processingQueue = DispatchQueue(label: "com.rudradave15.iris.ble")
 
     override init() {
         super.init()
@@ -70,9 +74,12 @@ final class GlassesProbe: NSObject, ObservableObject {
 
     func note(_ line: String) {
         let t = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        log.insert("\(t)  \(line)", at: 0)
-        // Cap the log so a long-running session doesn't grow it without bound (which freezes the List).
-        if log.count > 200 { log.removeLast(log.count - 200) }
+        // Callable from the background processing queue (post-READY), so touch the @Published log on main.
+        DispatchQueue.main.async {
+            self.log.insert("\(t)  \(line)", at: 0)
+            // Cap the log so a long-running session doesn't grow it without bound (which freezes the List).
+            if self.log.count > 200 { self.log.removeLast(self.log.count - 200) }
+        }
     }
 
     var logText: String { log.reversed().joined(separator: "\n") }
@@ -134,14 +141,20 @@ final class GlassesProbe: NSObject, ObservableObject {
         }
         channel = nil
         channelOpen = false
-        link = nil
-        bleLink?.fail(ProvisioningError("the link to the glasses closed"))
-        bleLink = nil
-        ready = false
         outbox = []
-        endSent = false
-        assembler.encrypted = false
-        while assembler.next() != nil {}
+        // link/bleLink/assembler are owned by whichever thread processes frames: main pre-READY, the queue post-READY.
+        // Tear them down there to avoid racing an in-flight received().
+        let wasReady = ready
+        ready = false
+        let teardown = {
+            self.bleLink?.fail(ProvisioningError("the link to the glasses closed"))
+            self.bleLink = nil
+            self.link = nil
+            self.endSent = false
+            self.assembler.encrypted = false
+            while self.assembler.next() != nil {}
+        }
+        if wasReady { processingQueue.async(execute: teardown) } else { teardown() }
     }
 
     // MARK: AirShield
@@ -492,7 +505,9 @@ extension GlassesProbe: StreamDelegate {
                 let n = input.read(&buf, maxLength: buf.count)
                 guard n > 0 else { break }
                 bytesIn += n
-                received(Array(buf[0..<n]))
+                let chunk = Array(buf[0..<n])
+                // Pre-READY (setup) on main; post-READY (high-rate session) off the main thread.
+                if ready { processingQueue.async { self.received(chunk) } } else { received(chunk) }
             }
         case .hasSpaceAvailable:
             flush()
