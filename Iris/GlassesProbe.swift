@@ -61,6 +61,10 @@ final class GlassesProbe: NSObject, ObservableObject {
     private let assembler = SduAssembler()
     private var outbox: [UInt8] = []
     private var endSent = false
+    // All BLE frame processing (decrypt, parse, keepalive) runs here, off the main thread, so a high-rate device-state
+    // stream can't freeze the UI. Streams stay scheduled on .main; only reads are handed to this queue, and only the
+    // output stream is written from main. link/bleLink/assembler are touched only on this queue.
+    private let processing = DispatchQueue(label: "com.rudradave15.iris.ble")
 
     override init() {
         super.init()
@@ -70,9 +74,12 @@ final class GlassesProbe: NSObject, ObservableObject {
 
     func note(_ line: String) {
         let t = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        log.insert("\(t)  \(line)", at: 0)
-        // Cap the log so a long-running session doesn't grow it without bound (which freezes the List).
-        if log.count > 200 { log.removeLast(log.count - 200) }
+        // Callable from any thread: the log is @Published, so touch it on main.
+        DispatchQueue.main.async {
+            self.log.insert("\(t)  \(line)", at: 0)
+            // Cap the log so a long-running session doesn't grow it without bound (which freezes the List).
+            if self.log.count > 200 { self.log.removeLast(self.log.count - 200) }
+        }
     }
 
     var logText: String { log.reversed().joined(separator: "\n") }
@@ -134,14 +141,17 @@ final class GlassesProbe: NSObject, ObservableObject {
         }
         channel = nil
         channelOpen = false
-        link = nil
-        bleLink?.fail(ProvisioningError("the link to the glasses closed"))
-        bleLink = nil
         ready = false
         outbox = []
-        endSent = false
-        assembler.encrypted = false
-        while assembler.next() != nil {}
+        // link/bleLink/assembler are owned by the processing queue; tear them down there to avoid racing a read.
+        processing.async {
+            self.bleLink?.fail(ProvisioningError("the link to the glasses closed"))
+            self.bleLink = nil
+            self.link = nil
+            self.endSent = false
+            self.assembler.encrypted = false
+            while self.assembler.next() != nil {}
+        }
     }
 
     // MARK: AirShield
@@ -154,8 +164,11 @@ final class GlassesProbe: NSObject, ObservableObject {
     }
 
     private func send(_ sdu: [UInt8]) {
-        outbox += sdu
-        flush()
+        // The output stream lives on the main run loop, so all writes go through main. Callable from any thread.
+        DispatchQueue.main.async {
+            self.outbox += sdu
+            self.flush()
+        }
     }
 
     private func flush() {
@@ -180,8 +193,7 @@ final class GlassesProbe: NSObject, ObservableObject {
         switch output {
         case .handshakeDone(let what):
             assembler.encrypted = true
-            handshakeOk = true
-            state = "Encrypted link up ✅"
+            DispatchQueue.main.async { self.handshakeOk = true; self.state = "Encrypted link up ✅" }
             note("Handshake done: \(what)")
             if ownershipMode {
                 startOwnership()
@@ -200,8 +212,7 @@ final class GlassesProbe: NSObject, ObservableObject {
                 return
             }
             if !decryptedOk {
-                decryptedOk = true
-                state = "Decrypted the glasses' reply ✅"
+                DispatchQueue.main.async { self.decryptedOk = true; self.state = "Decrypted the glasses' reply ✅" }
             }
             var line = String(format: "← decrypted: channel 0x%04X svc %d type 0x%X", info.channelId, info.serviceId, info.messageType)
             if info.hasError { line += String(format: " error 0x%X", info.errorId) }
@@ -228,8 +239,7 @@ final class GlassesProbe: NSObject, ObservableObject {
     private func startOwnership() {
         guard let link else { return }
         guard let source = loginSource, source.hasCachedLogin else {
-            ownerStep = nil
-            ownerResult = "Sign in to Meta first."
+            DispatchQueue.main.async { self.ownerStep = nil; self.ownerResult = "Sign in to Meta first." }
             ownershipMode = false
             return
         }
@@ -296,7 +306,7 @@ final class GlassesProbe: NSObject, ObservableObject {
 
     private func startOwnerSession() {
         guard let link, let key = OwnerStore.loadKey(), let binding = link.binding else {
-            sessionState = "Iris isn't the owner yet — run ownership setup first."
+            DispatchQueue.main.async { self.sessionState = "Iris isn't the owner yet — run ownership setup first." }
             sessionMode = false
             return
         }
@@ -311,11 +321,9 @@ final class GlassesProbe: NSObject, ObservableObject {
             do {
                 let trust = try runTrustExchange(link: ble, txChallenge: txChallenge,
                                                  credentials: TrustCredentials(privateKeyPem: key.pem, appPublicKey64: key.publicKey64))
-                DispatchQueue.main.async {
-                    self.note("Trust: tx=\(trust.txOk) rx=\(trust.rxOk) refusal=\(trust.refusal.map { "0x\(String($0, radix: 16))" } ?? "none")")
-                    // Our EndLinkSetup, sent on the main thread where the output stream lives.
-                    if let l = self.link { l.endLinkSetup().forEach(self.send) }
-                }
+                self.note("Trust: tx=\(trust.txOk) rx=\(trust.rxOk) refusal=\(trust.refusal.map { "0x\(String($0, radix: 16))" } ?? "none")")
+                // Our EndLinkSetup: seal() is thread-safe and send() writes on main.
+                link.endLinkSetup().forEach(self.send)
                 self.setSession("Finishing link setup…")
                 try self.awaitTheirEndLinkSetup(ble)
                 DispatchQueue.main.async { self.ready = true; self.sessionState = "Connected as owner ✅"; self.note("Session READY") }
@@ -476,7 +484,7 @@ extension GlassesProbe: CBPeripheralDelegate {
         channel.outputStream.schedule(in: .main, forMode: .default)
         channel.inputStream.open()
         channel.outputStream.open()
-        beginHandshake()
+        processing.async { self.beginHandshake() }
     }
 }
 
@@ -490,7 +498,8 @@ extension GlassesProbe: StreamDelegate {
                 let n = input.read(&buf, maxLength: buf.count)
                 guard n > 0 else { break }
                 bytesIn += n
-                received(Array(buf[0..<n]))
+                let chunk = Array(buf[0..<n])
+                processing.async { self.received(chunk) }
             }
         case .hasSpaceAvailable:
             flush()
