@@ -58,11 +58,6 @@ public final class DataXConnection {
         self.registry = registry
     }
 
-    /// Diagnostic: bytes held awaiting the rest of a message, and their head — a growing carry means the DataX
-    /// byte stream has lost alignment and no further message can be cut.
-    public var carriedBytes: Int { carry.count }
-    public var carriedHead: [UInt8] { Array(carry.prefix(16)) }
-
     // MARK: opening channels
 
     /// Allocate a local channel id for `serviceId` and bind it in the registry.

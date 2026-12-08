@@ -50,6 +50,10 @@ final class GlassesProbe: NSObject, ObservableObject {
     private var ownershipMode = false
     private var sessionMode = false
     private var bleLink: BleGlassesLink?
+    /// While an owner session is wanted, an unexpected drop (case, sleep, range) re-arms the connection instead of
+    /// giving up. Cleared only when the user disconnects. iOS holds central.connect pending until the glasses wake.
+    private var autoReconnect = false
+    private var reconnectTarget: FoundGlasses?
 
     private var central: CBCentralManager!
     private var target: CBPeripheral?
@@ -68,8 +72,6 @@ final class GlassesProbe: NSObject, ObservableObject {
     // Heartbeat: logs every 2s regardless of traffic, and re-subscribes if the glasses go silent.
     private var heartbeat: Timer?
     private var sessionMsgCount = 0
-    private var lastStallLog = Date.distantPast
-    private var lastRxLog = Date.distantPast
 
     override init() {
         super.init()
@@ -121,8 +123,27 @@ final class GlassesProbe: NSObject, ObservableObject {
     }
 
     func disconnect() {
+        // A user-initiated disconnect: stop the session and don't auto-reconnect.
+        autoReconnect = false
+        reconnectTarget = nil
+        sessionMode = false
         closeChannel()
         if let p = target { central.cancelPeripheralConnection(p) }
+    }
+
+    /// An unexpected session drop — the glasses were cased, slept, or went out of range. If the user still wants the
+    /// session, re-arm the connection; iOS keeps central.connect pending and fires didConnect when the glasses wake,
+    /// and the existing handshake→owner-session flow then resumes live data on its own.
+    private func onUnexpectedDrop() {
+        guard autoReconnect, sessionMode, pendingConnect == nil, let g = reconnectTarget else { return }
+        note("Link dropped — reconnecting when the glasses are available…")
+        sessionState = "Reconnecting…"
+        // A short delay avoids a hot loop if the glasses keep closing (e.g. while cased with BLE still up); iOS then
+        // holds central.connect pending until they wake.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.autoReconnect, self.sessionMode, self.pendingConnect == nil else { return }
+            self.connectAsOwner(g)
+        }
     }
 
     private func add(_ p: CBPeripheral, connected: Bool) {
@@ -194,13 +215,6 @@ final class GlassesProbe: NSObject, ObservableObject {
                 note("✗ \(error) on a \(sdu.count) byte frame: \(Array(sdu.prefix(16)).hex)")
             }
         }
-        // Diagnostic: if the assembler is holding bytes it can't cut into a frame, the stream has desynced.
-        // Log the stuck head + the length it computes, rate-limited, so we can see exactly which frame broke it.
-        if ready, assembler.buffered > 0, Date().timeIntervalSince(lastStallLog) >= 2.0 {
-            lastStallLog = Date()
-            let want = assembler.pendingFrameLength().map(String.init) ?? "need-more"
-            note("stall: \(assembler.buffered)B buffered, wants \(want), head=\(assembler.peek(16).hex)")
-        }
     }
 
     private func handle(_ output: SecureLink.Output) {
@@ -223,14 +237,6 @@ final class GlassesProbe: NSObject, ObservableObject {
             }
         case .message(let info, let payload, let raw):
             if (ownershipMode || sessionMode), let bleLink {
-                // Diagnostic (rate-limited): the decrypted frame header. A sane svc/type/len means the cipher is in
-                // sync and the message layer is dropping it; garbage means the rx cipher has desynced after the snapshot.
-                if ready, sessionMode, Date().timeIntervalSince(lastRxLog) >= 1.0 {
-                    lastRxLog = Date()
-                    note(String(format: "rx: ch 0x%04X svc %d type 0x%X len %d raw %dB: %@",
-                                info.channelId, info.serviceId, info.messageType, info.length, raw.count,
-                                Array(raw.prefix(12)).hex))
-                }
                 bleLink.ingest(raw: raw)
                 return
             }
@@ -324,6 +330,8 @@ final class GlassesProbe: NSObject, ObservableObject {
     /// Connect as the owner: handshake, prove ownership with the stored key, finish link setup, stay ready.
     func connectAsOwner(_ g: FoundGlasses) {
         sessionMode = true
+        autoReconnect = true
+        reconnectTarget = g
         ready = false
         sessionState = "Connecting…"
         connect(g)
@@ -437,9 +445,7 @@ final class GlassesProbe: NSObject, ObservableObject {
             let newBytes = self.bytesIn - lastBytes
             lastBytes = self.bytesIn
             let worn = self.worn.map { $0 ? "Y" : "N" } ?? "?"
-            let carry = ble.carryState
-            self.note("hb: +\(newBytes)B \(msgs) msgs carry=\(carry.count)B | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
-            if carry.count > 0 { self.note("   carry head=\(carry.head.hex)") }
+            self.note("hb: +\(newBytes)B \(msgs) msgs | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
             self.sessionMsgCount = 0
         }
     }
@@ -481,6 +487,8 @@ extension GlassesProbe: CBCentralManagerDelegate {
         if let next = pendingConnect {
             pendingConnect = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.start(next) }
+        } else {
+            onUnexpectedDrop()
         }
     }
 }
@@ -557,9 +565,12 @@ extension GlassesProbe: StreamDelegate {
             flush()
         case .errorOccurred:
             note("Stream error: \(aStream.streamError?.localizedDescription ?? "unknown")")
+            closeChannel()
+            onUnexpectedDrop()
         case .endEncountered:
             note("Glasses closed the channel")
             closeChannel()
+            onUnexpectedDrop()
         default:
             break
         }
