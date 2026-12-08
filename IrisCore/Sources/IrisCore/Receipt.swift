@@ -34,19 +34,38 @@ public struct Receipt {
         return rawPublicKey([UInt8](data))
     }
 
-    /// The body's top-level keys, sorted — for diagnosing where a field lives when extraction misses.
-    public func topLevelKeys() -> [String] { info?.raw.keys.sorted() ?? [] }
+    /// Every key name in the body, sorted, descending into string-encoded JSON (Meta double-encodes
+    /// `additional_data`) — for diagnosing where a field lives when extraction misses.
+    public func allKeys() -> [String] {
+        guard let json = try? JSONSerialization.jsonObject(with: Data(bodyJson)) else { return [] }
+        var keys = Set<String>()
+        collectJsonKeys(json, into: &keys)
+        return keys.sorted()
+    }
 }
 
-/// Depth-first search for the first string value under `key`, through nested objects and arrays.
+/// Depth-first search for the first string value under `key`, through nested objects, arrays, and any string value
+/// that is itself JSON (Meta's `additional_data` is a JSON string).
 private func findJsonString(_ json: Any, key: String) -> String? {
     if let dict = json as? [String: Any] {
         if let s = dict[key] as? String { return s }
         for v in dict.values { if let found = findJsonString(v, key: key) { return found } }
     } else if let arr = json as? [Any] {
         for v in arr { if let found = findJsonString(v, key: key) { return found } }
+    } else if let s = json as? String, let nested = try? JSONSerialization.jsonObject(with: Data(s.utf8)) {
+        return findJsonString(nested, key: key)
     }
     return nil
+}
+
+private func collectJsonKeys(_ json: Any, into keys: inout Set<String>) {
+    if let dict = json as? [String: Any] {
+        for (k, v) in dict { keys.insert(k); collectJsonKeys(v, into: &keys) }
+    } else if let arr = json as? [Any] {
+        for v in arr { collectJsonKeys(v, into: &keys) }
+    } else if let s = json as? String, let nested = try? JSONSerialization.jsonObject(with: Data(s.utf8)) {
+        collectJsonKeys(nested, into: &keys)
+    }
 }
 
 /// IdentityResponse `{1: certificate, 2: serial, 3: registration challenge, 4: DRK present, 5: secondary certificate}`.

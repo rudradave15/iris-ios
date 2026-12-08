@@ -296,7 +296,7 @@ final class GlassesProbe: NSObject, ObservableObject {
                     OwnerStore.deviceKey = deviceKey
                     self.note("Device key captured: \(deviceKey.count) bytes")
                 } else {
-                    self.note("Device key NOT found; receipt keys: \(changed.receipt.topLevelKeys())")
+                    self.note("Device key NOT found; all receipt keys: \(changed.receipt.allKeys())")
                 }
                 DispatchQueue.main.async {
                     self.ownerStep = nil
