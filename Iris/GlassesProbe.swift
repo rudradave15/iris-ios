@@ -72,6 +72,12 @@ final class GlassesProbe: NSObject, ObservableObject {
     // Heartbeat: logs every 2s regardless of traffic, and re-subscribes if the glasses go silent.
     private var heartbeat: Timer?
     private var sessionMsgCount = 0
+    // Constellation-manifest (svc10) sync state, reset each session. Installing the manifest persists ownership so a
+    // later cold reconnect's svc36 trust is accepted instead of refused (0x1043).
+    private var manifestStarted = false
+    private var manifestInstallSent = false
+    private var manifestDone = false
+    private var glassesProduct: Int?
 
     override init() {
         super.init()
@@ -351,6 +357,9 @@ final class GlassesProbe: NSObject, ObservableObject {
             sessionMode = false
             return
         }
+        manifestStarted = false
+        manifestInstallSent = false
+        manifestDone = false
         let ble = BleGlassesLink(link: link) { frame in
             DispatchQueue.main.async { self.send(frame) }
         }
@@ -418,11 +427,23 @@ final class GlassesProbe: NSObject, ObservableObject {
             if info.serviceId == svcPeerBuildInfo, info.messageType == peerDeviceInfoType,
                let deviceInfo = try? decodePeerDeviceInfo(message.payload) {
                 let firmware = parseBuild(deviceInfo.build)?.firmware
+                let product = productId(deviceInfo.build)
                 DispatchQueue.main.async {
-                    self.glassesModel = productName(productId(deviceInfo.build)) ?? (deviceInfo.model.isEmpty ? "Meta glasses" : deviceInfo.model)
+                    self.glassesModel = productName(product) ?? (deviceInfo.model.isEmpty ? "Meta glasses" : deviceInfo.model)
                     self.glassesSerial = deviceInfo.serial
                     self.glassesFirmware = (firmware?.isEmpty == false ? firmware : deviceInfo.wearablesRelease)
                 }
+                // Now that the product is known, kick off the constellation-manifest sync (once per session).
+                if !manifestStarted, OwnerStore.isOwner, OwnerStore.deviceKey != nil {
+                    manifestStarted = true
+                    glassesProduct = product
+                    note("Manifest: reading the glasses' authority version…")
+                    try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.getVersion, payload: [])
+                }
+            }
+            // svc10 VERSION_INFO: the glasses' manifest version + salt, driving the manifest install.
+            if info.messageType == ConstellationManifest.versionInfo, let v = try? ConstellationManifest.version(message.payload) {
+                handleManifestVersion(ble, v)
             }
             // svc28 device-state pushes (types 2005-2044) carry battery, wear, case, etc. Merge into the running state.
             if isDeviceStateType(info.messageType), let merged = try? decodeDeviceStatePush(message.payload, display: false, base: deviceState) {
@@ -441,6 +462,65 @@ final class GlassesProbe: NSObject, ObservableObject {
                 }
             }
         }
+    }
+
+    /// Drive the svc10 manifest install off the glasses' reported version/salt. First VERSION_INFO decides whether to
+    /// install (or re-send) the manifest; the second confirms the glasses took it.
+    private func handleManifestVersion(_ ble: BleGlassesLink, _ v: ConstellationManifest.Version) {
+        guard !manifestDone else { return }
+        if !manifestInstallSent {
+            // Already current? The glasses report the salt of what they hold.
+            if let stored = ManifestStore.salt, stored == v.salt {
+                manifestDone = true
+                note("Manifest: the glasses already hold ours ✅")
+                return
+            }
+            let blob: [UInt8]
+            if let stored = ManifestStore.blob {
+                blob = stored
+                note("Manifest: re-sending the stored manifest (glasses hold v\(v.version))…")
+            } else {
+                guard let built = try? buildManifest(reportedVersion: v.version) else {
+                    manifestDone = true
+                    note("Manifest: could not build (no device key?) — skipping.")
+                    return
+                }
+                blob = built.blob
+                ManifestStore.blob = built.blob
+                ManifestStore.salt = built.salt
+                ManifestStore.version = v.version + 1
+                note("Manifest: built v\(v.version + 1) (\(blob.count)B), installing…")
+            }
+            manifestInstallSent = true
+            try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.setAuthorityKey,
+                          payload: ConstellationManifest.authorityKeyMessage(ManifestStore.authorityKey().publicKey64))
+            for (type, payload) in ConstellationManifest.chunks(blob) {
+                try? ble.send(serviceId: ConstellationManifest.service, messageType: type, payload: payload)
+            }
+            try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.getVersion, payload: [])
+        } else {
+            manifestDone = true
+            if ManifestStore.salt == v.salt {
+                note("Manifest: installed ✅ — ownership should now persist across sleeps.")
+            } else {
+                note("Manifest: the glasses did not take it (they hold v\(v.version), salt mismatch).")
+            }
+        }
+    }
+
+    private func buildManifest(reportedVersion: UInt64) throws -> (blob: [UInt8], salt: [UInt8]) {
+        guard let deviceKey = OwnerStore.deviceKey else { throw ProvisioningError("no device key captured") }
+        let authority = ManifestStore.authorityKey()
+        let app = ManifestStore.appKey()
+        let device = ConstellationManifest.Device(
+            publicKey: deviceKey,
+            vendorData: ConstellationManifest.vendorData(product: glassesProduct ?? 0),
+            bleAddress: target?.identifier.uuidString ?? "")
+        let appEntry = ConstellationManifest.App(publicKey: app.publicKey64,
+                                                 bundleId: Bundle.main.bundleIdentifier ?? "com.rudradave15.iris")
+        return try ConstellationManifest.build(
+            authorityPem: authority.pem, authorityPublic64: authority.publicKey64,
+            devices: [device], apps: [appEntry], version: reportedVersion + 1, groupId: ManifestStore.groupId)
     }
 
     /// A 2-second heartbeat (on the main run loop): reports liveness — bytes in, messages decoded, current state.
