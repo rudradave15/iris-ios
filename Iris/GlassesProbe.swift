@@ -78,6 +78,8 @@ final class GlassesProbe: NSObject, ObservableObject {
     private var manifestInstallSent = false
     private var manifestDone = false
     private var glassesProduct: Int?
+    /// Set when VERSION_INFO arrived but the first manifest build is waiting on the glasses' product (build info).
+    private var manifestPendingVersion: UInt64?
 
     override init() {
         super.init()
@@ -360,6 +362,7 @@ final class GlassesProbe: NSObject, ObservableObject {
         manifestStarted = false
         manifestInstallSent = false
         manifestDone = false
+        manifestPendingVersion = nil
         let ble = BleGlassesLink(link: link) { frame in
             DispatchQueue.main.async { self.send(frame) }
         }
@@ -388,6 +391,13 @@ final class GlassesProbe: NSObject, ObservableObject {
                 ble.sessionReady = true
                 // Subscribe to svc28 device-state so the glasses push battery/wear/etc.
                 try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
+                // Kick off the constellation-manifest sync immediately (don't wait for the glasses' build info):
+                // read their authority version, then install/re-send in the pump as VERSION_INFO comes back.
+                if OwnerStore.isOwner, OwnerStore.deviceKey != nil {
+                    self.manifestStarted = true
+                    self.note("Manifest: reading the glasses' authority version…")
+                    try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.getVersion, payload: [])
+                }
                 self.pumpSession(ble)
             } catch {
                 DispatchQueue.main.async {
@@ -433,12 +443,11 @@ final class GlassesProbe: NSObject, ObservableObject {
                     self.glassesSerial = deviceInfo.serial
                     self.glassesFirmware = (firmware?.isEmpty == false ? firmware : deviceInfo.wearablesRelease)
                 }
-                // Now that the product is known, kick off the constellation-manifest sync (once per session).
-                if !manifestStarted, OwnerStore.isOwner, OwnerStore.deviceKey != nil {
-                    manifestStarted = true
-                    glassesProduct = product
-                    note("Manifest: reading the glasses' authority version…")
-                    try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.getVersion, payload: [])
+                glassesProduct = product
+                // If the first manifest build was waiting on the product, do it now.
+                if let pending = manifestPendingVersion, !manifestInstallSent, !manifestDone, ManifestStore.blob == nil {
+                    manifestPendingVersion = nil
+                    installManifest(ble, reportedVersion: pending)
                 }
             }
             // svc10 VERSION_INFO: the glasses' manifest version + salt, driving the manifest install.
@@ -467,45 +476,58 @@ final class GlassesProbe: NSObject, ObservableObject {
     /// Drive the svc10 manifest install off the glasses' reported version/salt. First VERSION_INFO decides whether to
     /// install (or re-send) the manifest; the second confirms the glasses took it.
     private func handleManifestVersion(_ ble: BleGlassesLink, _ v: ConstellationManifest.Version) {
-        guard !manifestDone else { return }
-        if !manifestInstallSent {
-            // Already current? The glasses report the salt of what they hold.
-            if let stored = ManifestStore.salt, stored == v.salt {
-                manifestDone = true
-                note("Manifest: the glasses already hold ours ✅")
-                return
-            }
-            let blob: [UInt8]
-            if let stored = ManifestStore.blob {
-                blob = stored
-                note("Manifest: re-sending the stored manifest (glasses hold v\(v.version))…")
-            } else {
-                guard let built = try? buildManifest(reportedVersion: v.version) else {
-                    manifestDone = true
-                    note("Manifest: could not build (no device key?) — skipping.")
-                    return
-                }
-                blob = built.blob
-                ManifestStore.blob = built.blob
-                ManifestStore.salt = built.salt
-                ManifestStore.version = v.version + 1
-                note("Manifest: built v\(v.version + 1) (\(blob.count)B), installing…")
-            }
-            manifestInstallSent = true
-            try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.setAuthorityKey,
-                          payload: ConstellationManifest.authorityKeyMessage(ManifestStore.authorityKey().publicKey64))
-            for (type, payload) in ConstellationManifest.chunks(blob) {
-                try? ble.send(serviceId: ConstellationManifest.service, messageType: type, payload: payload)
-            }
-            try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.getVersion, payload: [])
-        } else {
+        if manifestDone { return }
+        if manifestInstallSent {
+            // Second VERSION_INFO: did the glasses take the manifest we just sent?
             manifestDone = true
             if ManifestStore.salt == v.salt {
                 note("Manifest: installed ✅ — ownership should now persist across sleeps.")
             } else {
                 note("Manifest: the glasses did not take it (they hold v\(v.version), salt mismatch).")
             }
+            return
         }
+        // First VERSION_INFO: decide whether to install.
+        if let stored = ManifestStore.salt, stored == v.salt {
+            manifestDone = true
+            note("Manifest: the glasses already hold ours ✅")
+            return
+        }
+        // A fresh build needs the glasses' product; if it hasn't arrived yet, wait for the build-info message.
+        if ManifestStore.blob == nil, glassesProduct == nil {
+            manifestPendingVersion = v.version
+            note("Manifest: waiting for the glasses' build info to build…")
+            return
+        }
+        installManifest(ble, reportedVersion: v.version)
+    }
+
+    /// Build (first time) or re-send the stored manifest, then GET_VERSION again to confirm the glasses took it.
+    private func installManifest(_ ble: BleGlassesLink, reportedVersion: UInt64) {
+        guard !manifestInstallSent, !manifestDone else { return }
+        let blob: [UInt8]
+        if let stored = ManifestStore.blob {
+            blob = stored
+            note("Manifest: re-sending the stored manifest (glasses hold v\(reportedVersion))…")
+        } else {
+            guard let built = try? buildManifest(reportedVersion: reportedVersion) else {
+                manifestDone = true
+                note("Manifest: could not build (no device key?) — skipping.")
+                return
+            }
+            blob = built.blob
+            ManifestStore.blob = built.blob
+            ManifestStore.salt = built.salt
+            ManifestStore.version = reportedVersion + 1
+            note("Manifest: built v\(reportedVersion + 1) (\(blob.count)B), installing…")
+        }
+        manifestInstallSent = true
+        try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.setAuthorityKey,
+                      payload: ConstellationManifest.authorityKeyMessage(ManifestStore.authorityKey().publicKey64))
+        for (type, payload) in ConstellationManifest.chunks(blob) {
+            try? ble.send(serviceId: ConstellationManifest.service, messageType: type, payload: payload)
+        }
+        try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.getVersion, payload: [])
     }
 
     private func buildManifest(reportedVersion: UInt64) throws -> (blob: [UInt8], salt: [UInt8]) {
