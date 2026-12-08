@@ -493,12 +493,8 @@ final class GlassesProbe: NSObject, ObservableObject {
             note("Manifest: the glasses already hold ours ✅")
             return
         }
-        // A fresh build needs the glasses' product; if it hasn't arrived yet, wait for the build-info message.
-        if ManifestStore.blob == nil, glassesProduct == nil {
-            manifestPendingVersion = v.version
-            note("Manifest: waiting for the glasses' build info to build…")
-            return
-        }
+        // Install immediately — the glasses sleep within a few seconds when idle, and their build-info message
+        // (for the product) often never arrives, so don't wait for it; use whatever product we already have.
         installManifest(ble, reportedVersion: v.version)
     }
 
