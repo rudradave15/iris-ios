@@ -57,6 +57,8 @@ final class GlassesProbe: NSObject, ObservableObject {
 
     private var central: CBCentralManager!
     private var target: CBPeripheral?
+    /// The PSM last used to open the L2CAP channel, so a drop can reopen it on the held LE link without re-reading GATT.
+    private var lastPsm: CBL2CAPPSM?
     private var pendingConnect: FoundGlasses?
     private var channel: CBL2CAPChannel?
     private var triedDefaultPsm = false
@@ -137,15 +139,29 @@ final class GlassesProbe: NSObject, ObservableObject {
         if let p = target { central.cancelPeripheralConnection(p) }
     }
 
-    /// An unexpected session drop — the glasses were cased, slept, or went out of range. If the user still wants the
-    /// session, re-arm the connection; iOS keeps central.connect pending and fires didConnect when the glasses wake,
-    /// and the existing handshake→owner-session flow then resumes live data on its own.
+    /// An unexpected session drop — the glasses closed the L2CAP channel (cased, slept, idle) but, like the Meta app
+    /// and Visor, we KEEP the BLE/LE link held and just reopen the L2CAP channel on it. A full BLE teardown+reconnect
+    /// seems to make the glasses evict Iris's ownership (trust then refused, 0x1043); holding the LE link avoids that
+    /// and lets the session resume — and survive the case — the way Visor does. Only if the BLE link itself is gone
+    /// do we fall back to a full reconnect.
     private func onUnexpectedDrop() {
-        guard autoReconnect, sessionMode, pendingConnect == nil, let g = reconnectTarget else { return }
+        guard autoReconnect, sessionMode, pendingConnect == nil else { return }
+        if let p = target, p.state == .connected, let psm = lastPsm {
+            note("Link dropped — reopening L2CAP on the held LE connection…")
+            sessionState = "Reconnecting…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, self.autoReconnect, self.sessionMode, self.channel == nil,
+                      let p = self.target, p.state == .connected else { return }
+                self.handshakeOk = false
+                self.decryptedOk = false
+                self.openChannel(psm)
+            }
+            return
+        }
+        // The BLE link is gone — reconnect from scratch (iOS holds central.connect pending until the glasses wake).
+        guard let g = reconnectTarget else { return }
         note("Link dropped — reconnecting when the glasses are available…")
         sessionState = "Reconnecting…"
-        // A short delay avoids a hot loop if the glasses keep closing (e.g. while cased with BLE still up); iOS then
-        // holds central.connect pending until they wake.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             guard let self, self.autoReconnect, self.sessionMode, self.pendingConnect == nil else { return }
             self.connectAsOwner(g)
@@ -160,6 +176,7 @@ final class GlassesProbe: NSObject, ObservableObject {
 
     private func openChannel(_ psm: CBL2CAPPSM) {
         guard let p = target else { return }
+        lastPsm = psm
         note(String(format: "Opening L2CAP channel on PSM 0x%02X…", psm))
         p.openL2CAPChannel(psm)
     }
