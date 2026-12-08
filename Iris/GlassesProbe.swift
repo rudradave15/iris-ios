@@ -290,6 +290,14 @@ final class GlassesProbe: NSObject, ObservableObject {
                 }
                 OwnerStore.saveKey(key)
                 OwnerStore.serial = changed.identity.serial
+                // Capture the glasses' device EC key from the receipt — needed to build the constellation manifest
+                // that persists ownership. Log the outcome so we can see the receipt shape if it is not where expected.
+                if let deviceKey = changed.receipt.deviceEcPublicKey() {
+                    OwnerStore.deviceKey = deviceKey
+                    self.note("Device key captured: \(deviceKey.count) bytes")
+                } else {
+                    self.note("Device key NOT found; receipt keys: \(changed.receipt.topLevelKeys())")
+                }
                 DispatchQueue.main.async {
                     self.ownerStep = nil
                     self.ownerResult = "Iris now owns \(changed.identity.serial) ✅"

@@ -26,5 +26,18 @@ enum OwnerStore {
         set { UserDefaults.standard.set(newValue, forKey: serialKey) }
     }
 
+    /// The glasses' device EC public key (64 raw bytes), captured from Meta's receipt at change-owner. Needed to
+    /// build the constellation manifest. A public key, so stored in the clear.
+    static var deviceKey: [UInt8]? {
+        get {
+            guard let b64 = UserDefaults.standard.string(forKey: "iris.owner.deviceKey"),
+                  let data = Data(base64Encoded: b64) else { return nil }
+            return [UInt8](data)
+        }
+        set {
+            UserDefaults.standard.set(newValue.map { Data($0).base64EncodedString() }, forKey: "iris.owner.deviceKey")
+        }
+    }
+
     static var isOwner: Bool { serial != nil && loadKey() != nil }
 }

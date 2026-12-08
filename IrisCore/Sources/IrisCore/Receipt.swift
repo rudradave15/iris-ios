@@ -23,6 +23,30 @@ public struct Receipt {
 
     /// The body parsed for its fields (order does not matter for reading), or nil if it is not JSON.
     public var info: JSONObject? { JSONObject.parse(bodyJson) }
+
+    /// The glasses' device EC public key as 64 raw bytes — Meta's final receipt names it
+    /// `additional_data.device_ec_public_key`, "the key their constellation manifest lists them by". Searched for
+    /// anywhere in the body (the exact nesting varies); nil if absent or not a P-256 public key.
+    public func deviceEcPublicKey() -> [UInt8]? {
+        guard let json = try? JSONSerialization.jsonObject(with: Data(bodyJson)),
+              let b64 = findJsonString(json, key: "device_ec_public_key"),
+              let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
+        return rawPublicKey([UInt8](data))
+    }
+
+    /// The body's top-level keys, sorted — for diagnosing where a field lives when extraction misses.
+    public func topLevelKeys() -> [String] { info?.raw.keys.sorted() ?? [] }
+}
+
+/// Depth-first search for the first string value under `key`, through nested objects and arrays.
+private func findJsonString(_ json: Any, key: String) -> String? {
+    if let dict = json as? [String: Any] {
+        if let s = dict[key] as? String { return s }
+        for v in dict.values { if let found = findJsonString(v, key: key) { return found } }
+    } else if let arr = json as? [Any] {
+        for v in arr { if let found = findJsonString(v, key: key) { return found } }
+    }
+    return nil
 }
 
 /// IdentityResponse `{1: certificate, 2: serial, 3: registration challenge, 4: DRK present, 5: secondary certificate}`.
