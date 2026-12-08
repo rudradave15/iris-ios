@@ -406,10 +406,11 @@ final class GlassesProbe: NSObject, ObservableObject {
                 }
                 // From now on, keep the link alive (answer svc4, refuse svc30/79).
                 ble.sessionReady = true
-                // As Visor's onReady: ask for the glasses' build info (svc100 GET_INFO), then subscribe to svc28
-                // device-state so the glasses push battery/wear/etc.
+                // As Visor's onReady, in order: ask for the glasses' build info (svc100 GET_INFO), subscribe to svc28
+                // device-state, and sync the clock (svc22) the way the Meta app does on every connect.
                 try? ble.send(serviceId: svcPeerBuildInfo, messageType: peerGetInfoType, payload: [])
                 try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
+                try? ble.send(serviceId: svcDeviceInfo, messageType: mtDeviceInfoRequest, payload: clockSyncPayload())
                 // Kick off the constellation-manifest sync immediately (don't wait for the glasses' build info):
                 // read their authority version, then install/re-send in the pump as VERSION_INFO comes back.
                 if OwnerStore.isOwner, OwnerStore.deviceKey != nil {
@@ -568,6 +569,10 @@ final class GlassesProbe: NSObject, ObservableObject {
             let worn = self.worn.map { $0 ? "Y" : "N" } ?? "?"
             self.note("hb: +\(newBytes)B \(msgs) msgs | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
             self.sessionMsgCount = 0
+            // Proactive keepalive: iOS can't raise the BLE connection priority/PHY the way Visor does on Android, so
+            // the glasses see the link idle and close it after ~6s. Re-ask svc28 device-state each tick — it both
+            // keeps the link active (so the glasses don't drop/evict us) and refreshes the stats, even in the case.
+            try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
         }
     }
 
