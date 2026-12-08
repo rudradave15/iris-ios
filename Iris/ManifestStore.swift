@@ -39,22 +39,16 @@ enum ManifestStore {
         return g
     }
 
-    private static func bytes(_ key: String) -> [UInt8]? {
-        UserDefaults.standard.string(forKey: key).flatMap { Data(base64Encoded: $0) }.map { [UInt8]($0) }
-    }
-    private static func setBytes(_ value: [UInt8]?, _ key: String) {
-        UserDefaults.standard.set(value.map { Data($0).base64EncodedString() }, forKey: key)
-    }
-
-    /// The installed manifest blob, re-sent verbatim on reconnect.
-    static var blob: [UInt8]? {
-        get { bytes("iris.manifest.blob") }
-        set { setBytes(newValue, "iris.manifest.blob") }
-    }
-    /// The 4-byte salt of the installed manifest; the glasses report theirs in VERSION_INFO to compare.
-    static var salt: [UInt8]? {
-        get { bytes("iris.manifest.salt") }
-        set { setBytes(newValue, "iris.manifest.salt") }
+    /// A stable 4-byte salt, generated once and kept, so a rebuilt manifest keeps the same version identity and the
+    /// glasses report a matching salt once it is installed (lets reconnect skip a redundant re-install).
+    static var salt: [UInt8] {
+        if let b64 = UserDefaults.standard.string(forKey: "iris.manifest.salt"), let d = Data(base64Encoded: b64) {
+            return [UInt8](d)
+        }
+        var s = [UInt8](repeating: 0, count: 4)
+        _ = SecRandomCopyBytes(kSecRandomDefault, 4, &s)
+        UserDefaults.standard.set(Data(s).base64EncodedString(), forKey: "iris.manifest.salt")
+        return s
     }
     static var version: UInt64 {
         get { UInt64(UserDefaults.standard.integer(forKey: "iris.manifest.version")) }

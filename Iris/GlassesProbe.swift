@@ -488,7 +488,7 @@ final class GlassesProbe: NSObject, ObservableObject {
             return
         }
         // First VERSION_INFO: decide whether to install.
-        if let stored = ManifestStore.salt, stored == v.salt {
+        if ManifestStore.salt == v.salt {
             manifestDone = true
             note("Manifest: the glasses already hold ours ✅")
             return
@@ -498,29 +498,20 @@ final class GlassesProbe: NSObject, ObservableObject {
         installManifest(ble, reportedVersion: v.version)
     }
 
-    /// Build (first time) or re-send the stored manifest, then GET_VERSION again to confirm the glasses took it.
+    /// Build the manifest locally (cheap, no Meta) and install it over svc10, then GET_VERSION again to confirm.
     private func installManifest(_ ble: BleGlassesLink, reportedVersion: UInt64) {
         guard !manifestInstallSent, !manifestDone else { return }
-        let blob: [UInt8]
-        if let stored = ManifestStore.blob {
-            blob = stored
-            note("Manifest: re-sending the stored manifest (glasses hold v\(reportedVersion))…")
-        } else {
-            guard let built = try? buildManifest(reportedVersion: reportedVersion) else {
-                manifestDone = true
-                note("Manifest: could not build (no device key?) — skipping.")
-                return
-            }
-            blob = built.blob
-            ManifestStore.blob = built.blob
-            ManifestStore.salt = built.salt
-            ManifestStore.version = reportedVersion + 1
-            note("Manifest: built v\(reportedVersion + 1) (\(blob.count)B), installing…")
+        guard let built = try? buildManifest(reportedVersion: reportedVersion) else {
+            manifestDone = true
+            note("Manifest: could not build (no device/owner key?) — skipping.")
+            return
         }
+        ManifestStore.version = reportedVersion + 1
         manifestInstallSent = true
+        note("Manifest: installing v\(reportedVersion + 1) (\(built.blob.count)B)…")
         try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.setAuthorityKey,
                       payload: ConstellationManifest.authorityKeyMessage(ManifestStore.authorityKey().publicKey64))
-        for (type, payload) in ConstellationManifest.chunks(blob) {
+        for (type, payload) in ConstellationManifest.chunks(built.blob) {
             try? ble.send(serviceId: ConstellationManifest.service, messageType: type, payload: payload)
         }
         try? ble.send(serviceId: ConstellationManifest.service, messageType: ConstellationManifest.getVersion, payload: [])
@@ -528,17 +519,20 @@ final class GlassesProbe: NSObject, ObservableObject {
 
     private func buildManifest(reportedVersion: UInt64) throws -> (blob: [UInt8], salt: [UInt8]) {
         guard let deviceKey = OwnerStore.deviceKey else { throw ProvisioningError("no device key captured") }
+        // The manifest lists the phone by the OWNER key — the same key the svc36 trust signs with — so installing
+        // it persists the exact identity the glasses must recognise on a later reconnect.
+        guard let owner = OwnerStore.loadKey() else { throw ProvisioningError("no owner key") }
         let authority = ManifestStore.authorityKey()
-        let app = ManifestStore.appKey()
         let device = ConstellationManifest.Device(
             publicKey: deviceKey,
             vendorData: ConstellationManifest.vendorData(product: glassesProduct ?? 0),
             bleAddress: target?.identifier.uuidString ?? "")
-        let appEntry = ConstellationManifest.App(publicKey: app.publicKey64,
+        let appEntry = ConstellationManifest.App(publicKey: owner.publicKey64,
                                                  bundleId: Bundle.main.bundleIdentifier ?? "com.rudradave15.iris")
         return try ConstellationManifest.build(
             authorityPem: authority.pem, authorityPublic64: authority.publicKey64,
-            devices: [device], apps: [appEntry], version: reportedVersion + 1, groupId: ManifestStore.groupId)
+            devices: [device], apps: [appEntry], version: reportedVersion + 1,
+            groupId: ManifestStore.groupId, salt: ManifestStore.salt)
     }
 
     /// A 2-second heartbeat (on the main run loop): reports liveness — bytes in, messages decoded, current state.
