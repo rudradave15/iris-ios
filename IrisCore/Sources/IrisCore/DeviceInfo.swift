@@ -4,6 +4,9 @@ import Foundation
 /// svc100, peer_build_info. The glasses push their build fingerprint and serial as message type 3.
 public let svcPeerBuildInfo = 100
 public let peerDeviceInfoType = 3
+/// svc100 GET_INFO (empty payload): asks the glasses for their peer device info, answered with type 3. Visor sends it
+/// on every READY as a canary (core/connection Canary.kt); the glasses don't reliably push it unasked.
+public let peerGetInfoType = 1
 
 /// svc100 device identity: build fingerprint and serial.
 public struct DeviceInfo {

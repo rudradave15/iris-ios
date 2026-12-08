@@ -377,7 +377,10 @@ final class GlassesProbe: NSObject, ObservableObject {
                     if let l = self.link { l.endLinkSetup().forEach(self.send) }
                 }
                 self.setSession("Finishing link setup…")
-                try self.awaitTheirEndLinkSetup(ble)
+                // Best-effort, like Visor: a refused trust is not fatal — go to READY either way.
+                if !self.answerTheirEndLinkSetup(ble) {
+                    self.note("No EndLinkSetup from the glasses (trust \(trust.complete ? "ok" : "refused")) — continuing like Visor")
+                }
                 DispatchQueue.main.async {
                     self.ready = true
                     self.sessionState = "Connected as owner ✅"
@@ -386,7 +389,9 @@ final class GlassesProbe: NSObject, ObservableObject {
                 }
                 // From now on, keep the link alive (answer svc4, refuse svc30/79).
                 ble.sessionReady = true
-                // Subscribe to svc28 device-state so the glasses push battery/wear/etc.
+                // As Visor's onReady: ask for the glasses' build info (svc100 GET_INFO), then subscribe to svc28
+                // device-state so the glasses push battery/wear/etc.
+                try? ble.send(serviceId: svcPeerBuildInfo, messageType: peerGetInfoType, payload: [])
                 try? ble.send(serviceId: svcStatus, messageType: mtStatusInit, payload: deviceStateSubscribePayload())
                 // Kick off the constellation-manifest sync immediately (don't wait for the glasses' build info):
                 // read their authority version, then install/re-send in the pump as VERSION_INFO comes back.
@@ -401,24 +406,31 @@ final class GlassesProbe: NSObject, ObservableObject {
                     self.ready = false
                     self.sessionState = "✗ \(error)"
                     self.note("Owner session failed: \(error)")
-                    self.sessionMode = false
+                    // While auto-reconnect is armed, keep the session wanted so the drop handler reconnects.
+                    if !self.autoReconnect { self.sessionMode = false }
                 }
             }
         }
     }
 
-    private func awaitTheirEndLinkSetup(_ ble: BleGlassesLink) throws {
-        let deadline = Date().addingTimeInterval(10)
-        while Date() < deadline {
-            let message = try ble.receive(timeoutMs: 10_000, onSlow: nil)
+    /// Answer the glasses' EndLinkSetup if it arrives within a few seconds — best-effort, exactly as Visor's
+    /// answerTheirEndLinkSetup. After a refused trust (0x1043, e.g. a cold reconnect after the glasses slept) they
+    /// may never send it, yet the session still works: Visor goes to READY regardless ("the glasses decide") and the
+    /// glasses keep pushing device-state. Aborting here was why Iris had to re-own the glasses after every sleep.
+    /// Returns whether their EndLinkSetup arrived.
+    @discardableResult
+    private func answerTheirEndLinkSetup(_ ble: BleGlassesLink) -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while true {
+            let remainingMs = Int(deadline.timeIntervalSinceNow * 1000)
+            guard remainingMs > 0, let message = try? ble.receive(timeoutMs: remainingMs, onSlow: nil) else { return false }
             let info = message.info
             if info.messageType == LinkSetupMsgType.endLinkSetup && !info.hasError {
-                try ble.sendStatus(channelId: DataXConnection.mirror(info.channelId), errorId: IdentityStatus.success)
-                return
+                try? ble.sendStatus(channelId: DataXConnection.mirror(info.channelId), errorId: IdentityStatus.success)
+                return true
             }
             // Ignore anything else that arrives before their EndLinkSetup.
         }
-        throw ProvisioningError("the glasses did not send their EndLinkSetup")
     }
 
     /// The READY message loop. Feature handlers hook in here; the heartbeat timer reports liveness.
