@@ -78,8 +78,6 @@ final class GlassesProbe: NSObject, ObservableObject {
     private var manifestInstallSent = false
     private var manifestDone = false
     private var glassesProduct: Int?
-    /// Set when VERSION_INFO arrived but the first manifest build is waiting on the glasses' product (build info).
-    private var manifestPendingVersion: UInt64?
 
     override init() {
         super.init()
@@ -362,7 +360,6 @@ final class GlassesProbe: NSObject, ObservableObject {
         manifestStarted = false
         manifestInstallSent = false
         manifestDone = false
-        manifestPendingVersion = nil
         let ble = BleGlassesLink(link: link) { frame in
             DispatchQueue.main.async { self.send(frame) }
         }
@@ -444,11 +441,6 @@ final class GlassesProbe: NSObject, ObservableObject {
                     self.glassesFirmware = (firmware?.isEmpty == false ? firmware : deviceInfo.wearablesRelease)
                 }
                 glassesProduct = product
-                // If the first manifest build was waiting on the product, do it now.
-                if let pending = manifestPendingVersion, !manifestInstallSent, !manifestDone, ManifestStore.blob == nil {
-                    manifestPendingVersion = nil
-                    installManifest(ble, reportedVersion: pending)
-                }
             }
             // svc10 VERSION_INFO: the glasses' manifest version + salt, driving the manifest install.
             if info.messageType == ConstellationManifest.versionInfo, let v = try? ConstellationManifest.version(message.payload) {
