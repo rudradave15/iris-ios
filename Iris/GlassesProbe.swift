@@ -83,6 +83,11 @@ final class GlassesProbe: NSObject, ObservableObject {
     /// True once a session actually reached READY, so auto-reconnect only fires for a real session drop — never for a
     /// close during setup (which must fail cleanly, not race a soft L2CAP reopen).
     private var hadReadySession = false
+    /// Auto-reconnect bookkeeping: one attempt in flight at a time, with a bounded count so an idle/charging-induced
+    /// instant-close doesn't loop forever.
+    private var reconnecting = false
+    private var reconnectAttempts = 0
+    private let maxReconnectAttempts = 4
 
     override init() {
         super.init()
@@ -142,34 +147,31 @@ final class GlassesProbe: NSObject, ObservableObject {
         if let p = target { central.cancelPeripheralConnection(p) }
     }
 
-    /// An unexpected session drop — the glasses closed the L2CAP channel (cased, slept, idle) but, like the Meta app
-    /// and Visor, we KEEP the BLE/LE link held and just reopen the L2CAP channel on it. A full BLE teardown+reconnect
-    /// seems to make the glasses evict Iris's ownership (trust then refused, 0x1043); holding the LE link avoids that
-    /// and lets the session resume — and survive the case — the way Visor does. Only if the BLE link itself is gone
-    /// do we fall back to a full reconnect.
+    /// An unexpected session drop. Do ONE guarded, backed-off FULL reconnect (cancel the peripheral, which releases
+    /// the L2CAP PSM, then reconnect). A soft L2CAP reopen on the held link hammers openL2CAPChannel into
+    /// "PSM already connected" and iOS then holds the channel until the app dies, so it is not used. Give up after a
+    /// few tries rather than loop forever when the glasses are idle/charging and keep closing the link immediately.
     private func onUnexpectedDrop() {
-        // Only auto-reconnect a session that actually reached READY. A close during setup must fail cleanly, not
-        // race a soft L2CAP reopen against the still-running handshake/trust flow.
-        guard hadReadySession, autoReconnect, sessionMode, pendingConnect == nil else { return }
-        if let p = target, p.state == .connected, let psm = lastPsm {
-            note("Link dropped — reopening L2CAP on the held LE connection…")
-            sessionState = "Reconnecting…"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                guard let self, self.autoReconnect, self.sessionMode, self.channel == nil,
-                      let p = self.target, p.state == .connected else { return }
-                self.handshakeOk = false
-                self.decryptedOk = false
-                self.openChannel(psm)
-            }
+        guard hadReadySession, autoReconnect, sessionMode, pendingConnect == nil, !reconnecting else { return }
+        guard let g = reconnectTarget else { return }
+        reconnectAttempts += 1
+        if reconnectAttempts > maxReconnectAttempts {
+            autoReconnect = false
+            sessionState = "Couldn't keep the glasses connected — tap Connect to retry."
+            note("Auto-reconnect gave up after \(maxReconnectAttempts) tries (glasses keep closing the link when idle).")
             return
         }
-        // The BLE link is gone — reconnect from scratch (iOS holds central.connect pending until the glasses wake).
-        guard let g = reconnectTarget else { return }
-        note("Link dropped — reconnecting when the glasses are available…")
+        reconnecting = true
+        let delay = min(2.0 + Double(reconnectAttempts) * 2.0, 10.0)
+        note("Link dropped — reconnecting in \(Int(delay))s (try \(reconnectAttempts)/\(maxReconnectAttempts))…")
         sessionState = "Reconnecting…"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            guard let self, self.autoReconnect, self.sessionMode, self.pendingConnect == nil else { return }
-            self.connectAsOwner(g)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.reconnecting = false
+            guard self.autoReconnect, self.sessionMode, self.pendingConnect == nil else { return }
+            // Re-establish via connect() directly (sessionMode is already set, so handshakeDone routes to the owner
+            // session) — not connectAsOwner, so the attempt counter isn't reset.
+            self.connect(g)
         }
     }
 
@@ -367,6 +369,7 @@ final class GlassesProbe: NSObject, ObservableObject {
     func connectAsOwner(_ g: FoundGlasses) {
         sessionMode = true
         autoReconnect = true
+        reconnectAttempts = 0
         reconnectTarget = g
         ready = false
         sessionState = "Connecting…"
@@ -556,6 +559,7 @@ final class GlassesProbe: NSObject, ObservableObject {
             lastBytes = self.bytesIn
             let worn = self.worn.map { $0 ? "Y" : "N" } ?? "?"
             self.note("hb: +\(newBytes)B \(msgs) msgs | worn=\(worn) batt=\(self.batteryPercent.map(String.init) ?? "?") chg=\(self.batteryCharging ? "Y" : "N")")
+            if msgs > 0 { self.reconnectAttempts = 0 }  // a session that's actually delivering data is stable
             self.sessionMsgCount = 0
             // Proactive keepalive: iOS can't raise the BLE connection priority/PHY the way Visor does on Android, so
             // the glasses see the link idle and close it after ~6s. Re-ask svc28 device-state each tick — it both
