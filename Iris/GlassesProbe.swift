@@ -80,6 +80,9 @@ final class GlassesProbe: NSObject, ObservableObject {
     private var manifestInstallSent = false
     private var manifestDone = false
     private var glassesProduct: Int?
+    /// True once a session actually reached READY, so auto-reconnect only fires for a real session drop — never for a
+    /// close during setup (which must fail cleanly, not race a soft L2CAP reopen).
+    private var hadReadySession = false
 
     override init() {
         super.init()
@@ -145,7 +148,9 @@ final class GlassesProbe: NSObject, ObservableObject {
     /// and lets the session resume — and survive the case — the way Visor does. Only if the BLE link itself is gone
     /// do we fall back to a full reconnect.
     private func onUnexpectedDrop() {
-        guard autoReconnect, sessionMode, pendingConnect == nil else { return }
+        // Only auto-reconnect a session that actually reached READY. A close during setup must fail cleanly, not
+        // race a soft L2CAP reopen against the still-running handshake/trust flow.
+        guard hadReadySession, autoReconnect, sessionMode, pendingConnect == nil else { return }
         if let p = target, p.state == .connected, let psm = lastPsm {
             note("Link dropped — reopening L2CAP on the held LE connection…")
             sessionState = "Reconnecting…"
@@ -377,32 +382,28 @@ final class GlassesProbe: NSObject, ObservableObject {
         manifestStarted = false
         manifestInstallSent = false
         manifestDone = false
+        hadReadySession = false
         let ble = BleGlassesLink(link: link) { frame in
             DispatchQueue.main.async { self.send(frame) }
         }
         bleLink = ble
         let txChallenge = handshakeTxChallenge(glChallenge: binding.glChallenge, mySeed: binding.mySeed,
                                                glReqPub: binding.glReqPub, myPub: binding.myPub)
-        setSession("Finishing link setup…")
+        setSession("Proving ownership…")
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                // EndLinkSetup FIRST, as the first encrypted DATA frame; trust AFTER. A working iOS client
-                // (glasseslink) found that sending svc36 trust before EndLinkSetup makes the glasses go silent
-                // ("~12s of nothing") — which is exactly the dead wait Iris was seeing. Visor (Android) can get away
-                // with trust-first; iOS cannot. The main-queue send is FIFO, so this frame goes out before the trust
-                // frames that runTrustExchange queues next.
-                DispatchQueue.main.async {
-                    self.note("→ EndLinkSetup (encrypted)")
-                    if let l = self.link { l.endLinkSetup().forEach(self.send) }
-                }
-                self.setSession("Proving ownership…")
+                // Trust first, then EndLinkSetup. (EndLinkSetup-first — glasseslink's order — regressed us: the
+                // glasses closed ~1s after it in our change-owner flow. Trust-first is the order that reached READY.)
                 let trust = try runTrustExchange(link: ble, txChallenge: txChallenge,
                                                  credentials: TrustCredentials(privateKeyPem: key.pem, appPublicKey64: key.publicKey64))
                 DispatchQueue.main.async {
                     self.note("Trust: tx=\(trust.txOk) rx=\(trust.rxOk) refusal=\(trust.refusal.map { "0x\(String($0, radix: 16))" } ?? "none")")
+                    self.note("→ EndLinkSetup (encrypted)")
+                    if let l = self.link { l.endLinkSetup().forEach(self.send) }
                 }
                 DispatchQueue.main.async {
                     self.ready = true
+                    self.hadReadySession = true
                     self.sessionState = "Connected as owner ✅"
                     self.note("Session READY")
                     self.startHeartbeat(ble)
