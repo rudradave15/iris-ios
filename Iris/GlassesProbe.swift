@@ -383,20 +383,23 @@ final class GlassesProbe: NSObject, ObservableObject {
         bleLink = ble
         let txChallenge = handshakeTxChallenge(glChallenge: binding.glChallenge, mySeed: binding.mySeed,
                                                glReqPub: binding.glReqPub, myPub: binding.myPub)
-        setSession("Proving ownership…")
+        setSession("Finishing link setup…")
         DispatchQueue.global(qos: .userInitiated).async {
             do {
+                // EndLinkSetup FIRST, as the first encrypted DATA frame; trust AFTER. A working iOS client
+                // (glasseslink) found that sending svc36 trust before EndLinkSetup makes the glasses go silent
+                // ("~12s of nothing") — which is exactly the dead wait Iris was seeing. Visor (Android) can get away
+                // with trust-first; iOS cannot. The main-queue send is FIFO, so this frame goes out before the trust
+                // frames that runTrustExchange queues next.
+                DispatchQueue.main.async {
+                    self.note("→ EndLinkSetup (encrypted)")
+                    if let l = self.link { l.endLinkSetup().forEach(self.send) }
+                }
+                self.setSession("Proving ownership…")
                 let trust = try runTrustExchange(link: ble, txChallenge: txChallenge,
                                                  credentials: TrustCredentials(privateKeyPem: key.pem, appPublicKey64: key.publicKey64))
                 DispatchQueue.main.async {
                     self.note("Trust: tx=\(trust.txOk) rx=\(trust.rxOk) refusal=\(trust.refusal.map { "0x\(String($0, radix: 16))" } ?? "none")")
-                    // Our EndLinkSetup, sent on the main thread where the output stream lives.
-                    if let l = self.link { l.endLinkSetup().forEach(self.send) }
-                }
-                self.setSession("Finishing link setup…")
-                // Best-effort, like Visor: a refused trust is not fatal — go to READY either way.
-                if !self.answerTheirEndLinkSetup(ble) {
-                    self.note("No EndLinkSetup from the glasses (trust \(trust.complete ? "ok" : "refused")) — continuing like Visor")
                 }
                 DispatchQueue.main.async {
                     self.ready = true
@@ -431,26 +434,6 @@ final class GlassesProbe: NSObject, ObservableObject {
         }
     }
 
-    /// Answer the glasses' EndLinkSetup if it arrives within a few seconds — best-effort, exactly as Visor's
-    /// answerTheirEndLinkSetup. After a refused trust (0x1043, e.g. a cold reconnect after the glasses slept) they
-    /// may never send it, yet the session still works: Visor goes to READY regardless ("the glasses decide") and the
-    /// glasses keep pushing device-state. Aborting here was why Iris had to re-own the glasses after every sleep.
-    /// Returns whether their EndLinkSetup arrived.
-    @discardableResult
-    private func answerTheirEndLinkSetup(_ ble: BleGlassesLink) -> Bool {
-        let deadline = Date().addingTimeInterval(5)
-        while true {
-            let remainingMs = Int(deadline.timeIntervalSinceNow * 1000)
-            guard remainingMs > 0, let message = try? ble.receive(timeoutMs: remainingMs, onSlow: nil) else { return false }
-            let info = message.info
-            if info.messageType == LinkSetupMsgType.endLinkSetup && !info.hasError {
-                try? ble.sendStatus(channelId: DataXConnection.mirror(info.channelId), errorId: IdentityStatus.success)
-                return true
-            }
-            // Ignore anything else that arrives before their EndLinkSetup.
-        }
-    }
-
     /// The READY message loop. Feature handlers hook in here; the heartbeat timer reports liveness.
     private func pumpSession(_ ble: BleGlassesLink) {
         note("Session pump started")
@@ -460,6 +443,10 @@ final class GlassesProbe: NSObject, ObservableObject {
             catch { note("Session pump ended: \(error)"); break }
             let info = message.info
             sessionMsgCount += 1
+            // The glasses may send their EndLinkSetup after READY; acknowledge it so link setup stays complete.
+            if info.messageType == LinkSetupMsgType.endLinkSetup, !info.hasError {
+                try? ble.sendStatus(channelId: DataXConnection.mirror(info.channelId), errorId: IdentityStatus.success)
+            }
             // svc100 peer_build_info: the glasses push their identity. Surface model/serial/firmware.
             if info.serviceId == svcPeerBuildInfo, info.messageType == peerDeviceInfoType,
                let deviceInfo = try? decodePeerDeviceInfo(message.payload) {

@@ -52,6 +52,10 @@ public func runTrustExchange(link: GlassesLink, txChallenge: [UInt8], credential
             // The glasses pushed their own trust credential; acknowledge it on the mirror channel.
             try link.sendStatus(channelId: DataXConnection.mirror(info.channelId), errorId: IdentityStatus.success)
             rxOk = true
+        } else if !info.hasError, info.messageType == LinkSetupMsgType.endLinkSetup {
+            // We send EndLinkSetup before trust now, so the glasses' EndLinkSetup can arrive mid-exchange;
+            // acknowledge it with SUCCESS on the mirror channel so link setup completes.
+            try link.sendStatus(channelId: DataXConnection.mirror(info.channelId), errorId: IdentityStatus.success)
         }
         // Anything else is not part of the trust exchange; ignore it.
     }
